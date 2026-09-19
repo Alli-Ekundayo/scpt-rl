@@ -860,8 +860,8 @@ class PPOEALTrainer:
                 
                 with torch.no_grad():
                     effective_loss = (-batch_policy_surr + batch_constraint_pen) / batch_size
-                    total_policy_loss += effective_loss
-                    total_value_loss += batch_value_loss / batch_size
+                    total_policy_loss += float(effective_loss)
+                    total_value_loss += float(batch_value_loss / batch_size)
 
         # ------------------------------------------------------------------
         # Dual update (once per outer iteration)
@@ -871,15 +871,18 @@ class PPOEALTrainer:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+        rewards_arr = np.asarray(self.buffer.rewards, dtype=np.float32)
+        reward_mean = float(rewards_arr.mean()) if rewards_arr.size > 0 else 0.0
+
         return {
-            "reward_mean": float(torch.tensor(self.buffer.rewards, device=self.device).mean()),
+            "reward_mean": reward_mean,
             "phi_c": phi_c_estimates,
             "j_c": j_c_pi_k,           # raw per-step cost mean (should be small)
             "c_adv_mean": {             # GAE advantage mean per constraint
                 name: float((constraint_advs_dict[name] * legal_flags).sum() / legal_count)
                 for name in self.cfg.constraint_names
             },
-            "policy_loss": total_policy_loss,
-            "value_loss": total_value_loss,
+            "policy_loss": float(total_policy_loss),
+            "value_loss": float(total_value_loss),
             "lambdas": self.dual_updater.lambdas,
         }
