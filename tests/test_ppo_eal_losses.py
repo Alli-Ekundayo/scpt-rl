@@ -7,7 +7,6 @@ invert the policy gradient.
 """
 from __future__ import annotations
 
-import pytest
 import torch
 
 from scpt.agent.ppo_eal import (

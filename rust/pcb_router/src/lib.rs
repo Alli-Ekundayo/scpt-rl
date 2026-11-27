@@ -17,11 +17,8 @@ use pyo3::prelude::*;
 use grid_based_router::GridBasedRouter;
 use global_param::GlobalParam;
 
-/// Route a SCPT design (JSON-encoded) and return the routed design as JSON.
-///
-/// v1: returns the input design unchanged. The routing infrastructure runs
-/// internally but the result is not yet serialized back to the SCPT IR.
-/// A future pass will add segment/via serialization.
+/// Route a SCPT design (JSON-encoded) and return the routed design as JSON
+/// with a populated `"routes"` field containing segments, vias, and stats.
 #[pyfunction]
 #[pyo3(signature = (design_json, num_iterations=None, grid_scale=None))]
 fn route(
@@ -30,7 +27,7 @@ fn route(
     grid_scale: Option<u32>,
 ) -> PyResult<String> {
     let db = scpt_adapter::scpt_json_to_kicad_db(design_json)
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e))?;
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
     let mut params = GlobalParam::default();
     if let Some(n) = num_iterations {
         params.num_rip_up_reroute_iteration = n;

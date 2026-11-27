@@ -1,7 +1,6 @@
 """Tests for RolloutBuffer compact format compatibility and memory handling."""
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 import torch
 

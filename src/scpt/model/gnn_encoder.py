@@ -26,8 +26,6 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from scpt.training.data import build_pair_features
-
 
 class HeteroPCBEncoder(nn.Module):
     """MLP-per-node-type encoder (v1; real heterogeneous message passing
@@ -158,13 +156,13 @@ def build_node_features(
     }
 
 
-def encode_design(
-    design: dict[str, Any],
+def encode_node_features(
+    node_features: dict[str, torch.Tensor],
     encoder: HeteroPCBEncoder,
     active_idx: int,
     placed_indices: list[int],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Encode a design into component embeddings for policy/value use.
+    """Run `encoder` on pre-built node feature tensors and slice active/placed embeddings.
 
     Returns:
         z_comp_all: (N, d) component embeddings for the whole design.
@@ -172,11 +170,11 @@ def encode_design(
         Z_placed: (P, d) embeddings for already placed components.
     """
     device = next(encoder.parameters()).device
-    node_features = {
+    nf_on_device = {
         name: feats.to(device=device)
-        for name, feats in build_node_features(design).items()
+        for name, feats in node_features.items()
     }
-    encoded = encoder(node_features)
+    encoded = encoder(nf_on_device)
     z_comp_all = encoded["component"]
 
     if z_comp_all.shape[0] == 0:
@@ -196,6 +194,22 @@ def encode_design(
         Z_placed = z_comp_all.new_zeros((0, z_comp_all.shape[-1]))
 
     return z_comp_all, z_star, Z_placed
+
+
+def encode_design(
+    design: dict[str, Any],
+    encoder: HeteroPCBEncoder,
+    active_idx: int,
+    placed_indices: list[int],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Encode a design into component embeddings for policy/value use.
+
+    Returns:
+        z_comp_all: (N, d) component embeddings for the whole design.
+        z_star: (d,) embedding for the active component.
+        Z_placed: (P, d) embeddings for already placed components.
+    """
+    return encode_node_features(build_node_features(design), encoder, active_idx, placed_indices)
 
 
 def _hash_float(s: str) -> float:

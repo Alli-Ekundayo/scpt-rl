@@ -37,7 +37,7 @@ pub fn board_output_to_pcb_design(bo: BoardOutput) -> PcbDesign {
     let components = bo
         .components
         .iter()
-        .map(|c| convert_component(c))
+        .map(convert_component)
         .collect::<Vec<_>>();
 
     // Build lookup tables for net pad-ref resolution.

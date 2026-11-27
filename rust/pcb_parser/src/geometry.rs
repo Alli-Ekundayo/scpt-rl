@@ -107,8 +107,7 @@ pub fn clearance_cost(d: &PcbDesign, min_spacing: f64) -> f64 {
     for idx_a in 0..placed.len() {
         let (ca, pa) = placed[idx_a];
         let bb_a = courtyard_aabb(d, ca, pa, min_spacing);
-        for idx_b in (idx_a + 1)..placed.len() {
-            let (cb, pb) = placed[idx_b];
+        for &(cb, pb) in &placed[(idx_a + 1)..] {
             let bb_b = courtyard_aabb(d, cb, pb, min_spacing);
             if let Some(overlap) = aabb_overlap_area(&bb_a, &bb_b) {
                 cost += overlap;
@@ -245,7 +244,7 @@ pub fn orient_score(d: &PcbDesign, partition: &PartitionSpec) -> f64 {
     // matching the DRC clearance scale in typical 50–100 mm boards.
     const VARIANCE_SCALING: f64 = 0.01;
     let mean_var = (vx + vy) * 0.5;
-    (1.0 + mean_var * VARIANCE_SCALING).recip().max(0.0).min(1.0)
+    (1.0 + mean_var * VARIANCE_SCALING).recip().clamp(0.0, 1.0)
 }
 
 fn variance(xs: &[f64]) -> f64 {

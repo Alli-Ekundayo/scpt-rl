@@ -245,8 +245,6 @@ def render_3d_frames_trimesh(
     if available; falls back to a matplotlib-based isometric wireframe render
     if pyrender is not installed.
     """
-    import math
-    import numpy as np
 
     step_path = _export_step(board, out_dir, kicad_cli)
     frames_dir.mkdir(parents=True, exist_ok=True)
@@ -267,10 +265,11 @@ def render_3d_frames_trimesh(
         if isinstance(scene, trimesh.Trimesh):
             scene = trimesh.Scene(scene)
 
-        try:
-            import pyrender
+        import importlib.util
+
+        if importlib.util.find_spec("pyrender") is not None:
             _render_with_pyrender(scene, frames_dir, azimuths, width, height, elevation, paths)
-        except ImportError:
+        else:
             log.info("Rendering populated 3D board with matplotlib renderer …")
             _render_with_matplotlib(scene, board, frames_dir, azimuths, width, height, elevation, paths)
 
@@ -350,7 +349,6 @@ def _render_with_matplotlib(scene, board_path: Path, frames_dir: Path, azimuths,
     """Render 3D orbit frames with PCB substrate + placed components."""
     import os
     os.environ.setdefault("MPLCONFIGDIR", "/tmp/mpl")
-    import math
     import numpy as np
     import matplotlib
     matplotlib.use("Agg")
@@ -388,7 +386,8 @@ def _render_with_matplotlib(scene, board_path: Path, frames_dir: Path, azimuths,
 
     # Add 3D component boxes from board placement
     try:
-        import pcb_parser, json
+        import pcb_parser
+        import json
         design = json.loads(pcb_parser.load_kicad_pcb(str(board_path)))
         bounds = design["board"]["bounds"]
         bw, bh = max(bounds["w"], 20.0), max(bounds["h"], 20.0)

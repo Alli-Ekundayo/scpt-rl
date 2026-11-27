@@ -20,10 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 from dataclasses import dataclass, field
-from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -108,7 +105,16 @@ class BCDataset:
         grid_xy = torch.from_numpy(np.stack([xx.ravel(), yy.ravel()], axis=-1).astype(np.float32))
 
         # Simulate the episode step-by-step, extracting expert actions.
-        positions = design.get("placement", {}).get("positions", [None] * len(components))
+        from scpt.model.gnn_encoder import build_node_features
+        from scpt.training.data import build_pair_features
+
+        expert_positions = design.get("placement", {}).get("positions", [None] * len(components))
+        progressive_positions: list[dict | None] = [None] * len(components)
+        step_design = dict(design)
+        step_design["placement"] = {
+            **design.get("placement", {}),
+            "positions": progressive_positions,
+        }
         d = self.cfg.d
         pair_dim = self.cfg.pair_dim
 
@@ -121,7 +127,7 @@ class BCDataset:
             ref_des = comp.get("ref_des", f"COMP_{comp_idx}")
 
             # Expert position for this component.
-            expert_pos = positions[comp_idx]
+            expert_pos = expert_positions[comp_idx]
             if expert_pos is None:
                 logger.debug("BC: %s/%s has no expert position; skipping", board_path_str, ref_des)
                 continue
@@ -136,11 +142,6 @@ class BCDataset:
             cy = max(0, min(H - 1, cy))
             expert_action = cy * W + cx
 
-            # Build stub observation (no Rust wheel needed for BC).
-            z_star = torch.zeros(d)
-            Z_placed = torch.zeros(max(len(placed_comp_indices), 1), d)
-            F_pair = torch.zeros(max(len(placed_comp_indices), 1), pair_dim)
-
             # Simple action mask: mark already-placed cells as illegal.
             action_mask = torch.ones(grid_cells)
             for cell_idx in placed_cells:
@@ -154,11 +155,30 @@ class BCDataset:
                     board_path_str, ref_des, expert_action,
                 )
                 # Still advance the episode state.
+                progressive_positions[comp_idx] = expert_pos
                 placed_comp_indices.append(comp_idx)
                 placed_cells.add(expert_action)
                 continue
 
+            # Build real progressive node features and live pair features (no future leakage).
+            node_features = build_node_features(step_design)
+            raw_pair = build_pair_features(step_design, comp_idx, placed_comp_indices)
+            if raw_pair.shape[-1] == pair_dim:
+                F_pair = raw_pair
+            else:
+                F_pair = torch.zeros((len(placed_comp_indices), pair_dim), dtype=torch.float32)
+                if raw_pair.numel() > 0:
+                    cols = min(pair_dim, raw_pair.shape[-1])
+                    F_pair[:, :cols] = raw_pair[:, :cols]
+
+            # Fallback zero embeddings used only when no encoder is supplied to bc_loss/bc_pretrain.
+            z_star = torch.zeros(d)
+            Z_placed = torch.zeros(len(placed_comp_indices), d)
+
             obs = {
+                "active_idx": comp_idx,
+                "placed_indices": list(placed_comp_indices),
+                "node_features": node_features,
                 "z_star": z_star,
                 "Z_placed": Z_placed,
                 "F_pair": F_pair,
@@ -171,6 +191,7 @@ class BCDataset:
                 "board_path": board_path_str,
                 "ref_des": ref_des,
             })
+            progressive_positions[comp_idx] = expert_pos
             placed_comp_indices.append(comp_idx)
             placed_cells.add(expert_action)
 
@@ -198,6 +219,7 @@ def bc_loss(
     policy: nn.Module,
     step: dict,
     cfg: Any,
+    encoder: nn.Module | None = None,
 ) -> torch.Tensor:
     """Compute BC cross-entropy loss for one step.
 
@@ -205,6 +227,8 @@ def bc_loss(
         policy: SCPTPolicy instance.
         step: dict with keys obs, expert_action.
         cfg: namespace (unused currently; reserved for future weighting).
+        encoder: optional HeteroPCBEncoder; when provided and `obs` contains
+            `node_features`, computes live component embeddings with autograd.
 
     Returns:
         Scalar cross-entropy loss.
@@ -213,8 +237,20 @@ def bc_loss(
     device = next(policy.parameters()).device
     expert_action = torch.tensor(step["expert_action"], dtype=torch.long, device=device)
 
-    z_star = obs["z_star"].to(device=device)
-    Z_placed = obs["Z_placed"].to(device=device)
+    if encoder is not None and obs.get("node_features") is not None:
+        from scpt.model.gnn_encoder import encode_node_features
+
+        _, z_star, Z_placed = encode_node_features(
+            obs["node_features"],
+            encoder,
+            obs["active_idx"],
+            obs["placed_indices"],
+        )
+        z_star = z_star.to(device=device)
+        Z_placed = Z_placed.to(device=device)
+    else:
+        z_star = obs["z_star"].to(device=device)
+        Z_placed = obs["Z_placed"].to(device=device)
     F_pair = obs["F_pair"].to(device=device)
     grid_xy = obs["grid_xy"].to(device=device)
     action_mask = obs["action_mask"].to(device=device)
@@ -231,8 +267,9 @@ def bc_pretrain(
     policy: nn.Module,
     dataset: BCDataset,
     cfg: Any,
+    encoder: nn.Module | None = None,
 ) -> None:
-    """Train the policy to imitate expert placements. Modifies policy in-place.
+    """Train the policy (and optional encoder) to imitate expert placements.
 
     Args:
         policy: SCPTPolicy instance (modified in-place).
@@ -241,13 +278,18 @@ def bc_pretrain(
             - epochs (int): number of epochs over the full dataset
             - lr (float): learning rate
             (other fields ignored)
+        encoder: optional HeteroPCBEncoder trained jointly with `policy`.
     """
     steps = dataset.all_steps()
     if not steps:
         logger.warning("BCDataset is empty — skipping BC pretraining")
         return
 
-    optimizer = optim.Adam(policy.parameters(), lr=cfg.lr)
+    params = list(policy.parameters())
+    if encoder is not None:
+        params += list(encoder.parameters())
+        encoder.train()
+    optimizer = optim.Adam(params, lr=cfg.lr)
     policy.train()
     bc_batch_size = getattr(cfg, "bc_batch_size", 32)
     
@@ -262,7 +304,7 @@ def bc_pretrain(
             batch_loss = torch.tensor(0.0, device=next(policy.parameters()).device)
             for i in batch_indices:
                 step = steps[i]
-                loss = bc_loss(policy, step, cfg)
+                loss = bc_loss(policy, step, cfg, encoder=encoder)
                 (loss / len(batch_indices)).backward()
                 batch_loss = batch_loss + loss.detach()
             optimizer.step()
@@ -273,15 +315,26 @@ def bc_pretrain(
         logger.debug("BC epoch %d/%d: avg_loss=%.4f", epoch + 1, cfg.epochs, avg)
 
 
-def eval_bc_loss(policy: nn.Module, dataset: BCDataset, cfg: Any) -> float:
+def eval_bc_loss(
+    policy: nn.Module,
+    dataset: BCDataset,
+    cfg: Any,
+    encoder: nn.Module | None = None,
+) -> float:
     """Evaluate BC loss on the dataset (no gradient). Returns mean loss."""
     steps = dataset.all_steps()
     if not steps:
         return float("nan")
+    was_training = policy.training
+    encoder_was_training = encoder.training if encoder is not None else False
     policy.eval()
+    if encoder is not None:
+        encoder.eval()
     total = 0.0
     with torch.no_grad():
         for step in steps:
-            total += bc_loss(policy, step, cfg).item()
-    policy.train()
+            total += bc_loss(policy, step, cfg, encoder=encoder).item()
+    policy.train(was_training)
+    if encoder is not None:
+        encoder.train(encoder_was_training)
     return total / len(steps)

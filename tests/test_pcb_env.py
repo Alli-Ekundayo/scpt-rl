@@ -85,15 +85,14 @@ def test_reset_reloads_fresh_placement():
     legal = (obs["action_mask"] > 0).nonzero()[0]
     if len(legal) > 0:
         env.step(int(legal[0]))
-    # Reset again — should be back to initial state.
+    # Reset again — should be back to an empty, unplaced board at step_idx=0.
     obs2, _ = env.reset(seed=42)
-    # The initial design has all components pre-placed (from the KiCad file),
-    # but step_idx should be 0 after reset.
     assert env.state.step_idx == 0
+    assert all(p is None for p in env.state.design["placement"]["positions"])
+    assert (obs2["action_mask"] > 0).any()
 
 
 def test_custom_max_components():
-    from scpt.env.pcb_env import EnvConfig
     cfg = EnvConfig(max_components=50)
     env = PcbPlacementEnv(FIXTURE, cfg=cfg)
     obs, _ = env.reset(seed=42)
@@ -130,9 +129,6 @@ def test_mask_forbids_board_edge_placements():
     active_order_idx = st.step_idx if st.step_idx < len(st.placement_order) else 0
     active_comp_idx = st.placement_order[active_order_idx]
     active_comp = st.design["components"][active_comp_idx]
-    active_cyd_pts = (
-        active_comp.get("footprint", {}).get("courtyard", {}).get("points", [])
-    )
     res = env.cfg.grid_resolution_mm
     margin = max(1, int(math.ceil(env.cfg.min_spacing_mm / res)))
 

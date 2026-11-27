@@ -170,3 +170,34 @@ def test_eval_bc_loss_returns_finite():
     loss = eval_bc_loss(policy, dataset, cfg)
     if dataset.all_steps():
         assert torch.isfinite(torch.tensor(loss))
+
+
+def test_bc_dataset_builds_real_pair_features_and_trains_encoder():
+    """BC dataset should compute non-zero pair features for shared nets and train encoder."""
+    from scpt.model.gnn_encoder import HeteroPCBEncoder
+
+    torch.manual_seed(0)
+    design = _small_design(n_comps=3)
+    # Connect R1 and R2 on a shared signal net so F_pair is non-zero on step 1.
+    design["nets"].append({"name": "SHARED", "role": "signal", "pads": [[0, 0], [1, 0]]})
+    cfg = _cfg(epochs=10, lr=5e-3)
+    dataset = BCDataset(board_paths=[design], cfg=cfg)
+
+    steps = dataset.all_steps()
+    assert len(steps) >= 2
+    assert steps[1]["obs"]["F_pair"].abs().sum().item() > 0.0
+    assert "node_features" in steps[0]["obs"]
+
+    encoder = HeteroPCBEncoder({"component": 6, "pad": 4, "net": 6}, hidden=D)
+    policy = _make_policy()
+    enc_before = [p.detach().clone() for p in encoder.projections["component"].parameters()]
+
+    initial_loss = eval_bc_loss(policy, dataset, cfg, encoder=encoder)
+    bc_pretrain(policy, dataset, cfg, encoder=encoder)
+    final_loss = eval_bc_loss(policy, dataset, cfg, encoder=encoder)
+
+    enc_after = [p.detach().clone() for p in encoder.projections["component"].parameters()]
+    assert any(not torch.allclose(b, a) for b, a in zip(enc_before, enc_after)), (
+        "HeteroPCBEncoder weights did not update during BC pretraining"
+    )
+    assert final_loss < initial_loss

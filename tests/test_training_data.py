@@ -1,7 +1,6 @@
 """Tests for functional clustering and BC/RL ordering."""
 from __future__ import annotations
 
-import pytest
 
 from scpt.training.data import (
     area_descending_cluster_order,

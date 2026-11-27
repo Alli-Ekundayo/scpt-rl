@@ -12,8 +12,6 @@ import sys
 import types
 from types import SimpleNamespace
 
-import numpy as np
-import pytest
 
 
 # ---------------------------------------------------------------------------

@@ -40,7 +40,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -48,7 +47,7 @@ from typing import Any
 os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 try:
     import pyrender
@@ -524,7 +523,6 @@ class Renderer3D:
         for comp in self.design["components"]:
             ref = comp["ref_des"]
             val = comp.get("value", "").lower()
-            fp = comp.get("footprint", {})
 
             parts = []
             if ref.startswith("C") and ("uf" in val or "elect" in val or ref in ["C1", "C2"]):

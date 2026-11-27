@@ -1,9 +1,11 @@
 # ── SCPT-RL project-specific ─────────────────────────────────────────────
 
-# Training run artefacts (checkpoints, logs, plots)
+# Training run artefacts (checkpoints, logs, plots, renders, videos)
 runs/
 plots/
+renders/
 wandb/
+*.mp4
 
 # Evaluation output
 results/

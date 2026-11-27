@@ -1,7 +1,6 @@
 """Tests for SCPT transformer policy."""
 from __future__ import annotations
 
-import pytest
 import torch
 
 from scpt.model.scpt_transformer import SCPTPolicy

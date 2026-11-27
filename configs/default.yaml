@@ -73,12 +73,12 @@ ppo:
   constraint_names:
     - c_hpwl
     - c_clearance
-    - c_partition
+    # - c_partition             # deferred until pcb_parser exposes partition-cut
 
   constraint_budgets:
     c_hpwl: 500.0             # allowed HPWL cost per episode (mm · net-count)
     c_clearance: 0.0          # clearance cost budget (0 = no violation allowed)
-    c_partition: 1.15         # ≤ 1.15× the expert partition-cut cost
+    # c_partition: 1.15       # ≤ 1.15× the expert partition-cut cost
 
   # Dual ascent
   dual_alpha: 0.01            # λ ascent step size

@@ -17,6 +17,8 @@ from typing import Any
 
 import torch
 
+from scpt.utils import polygon_area
+
 
 # ---------------------------------------------------------------------------
 # Union-Find
@@ -75,8 +77,6 @@ def functional_clusters(design: dict[str, Any]) -> list[int]:
 # ---------------------------------------------------------------------------
 # BC/RL ordering
 # ---------------------------------------------------------------------------
-
-from scpt.utils import polygon_area
 
 def _courtyard_area(component: dict[str, Any]) -> float:
     pts = component.get("footprint", {}).get("courtyard", {}).get("points", [])
@@ -148,9 +148,6 @@ def find_symmetry_pairs(
             diff_partners[net["name"]] = partner
 
     # Find components on diff-pair nets.
-    comp_ref_to_idx: dict[str, int] = {
-        c["ref_des"]: i for i, c in enumerate(design["components"])
-    }
     comp_idx_to_ref: dict[int, str] = {
         i: c["ref_des"] for i, c in enumerate(design["components"])
     }
@@ -214,7 +211,6 @@ def build_pair_features(
 
     components = design.get("components", [])
     nets = design.get("nets", [])
-    placement = design.get("placement", {})
     cluster_ids = functional_clusters(design) if components else []
 
     comp_net_info = _component_net_info(design)

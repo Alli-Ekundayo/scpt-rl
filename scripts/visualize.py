@@ -36,10 +36,8 @@ import logging
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 import matplotlib.pyplot as plt
-import matplotlib.ticker as mticker
 import numpy as np
 
 logger = logging.getLogger("scpt.visualize")
@@ -585,9 +583,8 @@ def main(argv: list[str] | None = None) -> None:
             print("--heatmap requires --checkpoint, --config, and --board")
             sys.exit(1)
 
-        from scpt.utils import dict_to_ns as _dict_to_ns, load_cfg as _load_cfg
+        from scpt.utils import load_cfg as _load_cfg
         from scpt.model.scpt_transformer import SCPTPolicy
-        from scpt.model.value_heads import ValueHeads
 
         cfg = _load_cfg(args.config)
 
@@ -598,7 +595,6 @@ def main(argv: list[str] | None = None) -> None:
         model_pair_dim = ckpt_cfg_dict.get("model", {}).get("pair_dim", cfg.model.pair_dim)
         model_n_heads = ckpt_cfg_dict.get("model", {}).get("n_heads", cfg.model.n_heads)
         model_n_layers = ckpt_cfg_dict.get("model", {}).get("n_layers", cfg.model.n_layers)
-        constraint_names = ckpt_cfg_dict.get("ppo", {}).get("constraint_names", list(cfg.ppo.constraint_names))
 
         policy = SCPTPolicy(d=model_d, pair_dim=model_pair_dim, n_heads=model_n_heads, n_layers=model_n_layers)
         policy.load_state_dict(ckpt["policy_state"])

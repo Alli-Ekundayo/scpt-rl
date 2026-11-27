@@ -1,7 +1,6 @@
 """Tests for MomentumDualUpdater."""
 from __future__ import annotations
 
-import pytest
 
 from scpt.agent.lagrangian import MomentumDualUpdater
 

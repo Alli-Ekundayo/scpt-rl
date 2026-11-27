@@ -11,11 +11,8 @@ from __future__ import annotations
 
 import math
 from types import SimpleNamespace
-from typing import Any
 
-import numpy as np
 import torch
-import pytest
 
 from scpt.agent.ppo_eal import PPOEALTrainer, RolloutBuffer
 from scpt.model.scpt_transformer import SCPTPolicy
@@ -328,3 +325,77 @@ def test_constraint_adv_std_computed_over_legal_steps_only():
     assert "phi_c" in diag
     assert "c_hpwl" in diag["phi_c"]
     assert math.isfinite(diag["phi_c"]["c_hpwl"])
+
+
+def test_encoder_receives_gradients_during_ppo_update():
+    """Regression: HeteroPCBEncoder parameters must receive gradients and update during PPO."""
+    from scpt.model.gnn_encoder import HeteroPCBEncoder
+
+    torch.manual_seed(0)
+    encoder = HeteroPCBEncoder({"component": 6, "pad": 4, "net": 6}, hidden=32)
+    policy = _make_policy()
+    vh = _make_value_heads()
+    cfg = _default_cfg(lr=1e-2, epochs=2, minibatch_size=2)
+    trainer = PPOEALTrainer(policy, vh, cfg, encoder=encoder)
+
+    class _DesignEnv:
+        def __init__(self):
+            self._step = 0
+            self._design = {
+                "board": {"bounds": {"x": 0.0, "y": 0.0, "w": 10.0, "h": 10.0}},
+                "components": [
+                    {
+                        "ref_des": "R1",
+                        "footprint": {
+                            "courtyard": {"points": [[-1, -1], [1, -1], [1, 1], [-1, 1]]},
+                            "pads": [{"local_pos": [0.0, 0.0], "net_name": "N1", "electrical_proxy_confidence": 1.0}],
+                        },
+                    },
+                    {
+                        "ref_des": "R2",
+                        "footprint": {
+                            "courtyard": {"points": [[-1, -1], [1, -1], [1, 1], [-1, 1]]},
+                            "pads": [{"local_pos": [0.0, 0.0], "net_name": "N1", "electrical_proxy_confidence": 1.0}],
+                        },
+                    },
+                ],
+                "nets": [{"name": "N1", "role": "signal", "pads": [[0, 0], [1, 0]]}],
+                "placement": {"positions": [None, None], "placement_order": [0, 1]},
+            }
+
+        def _obs(self):
+            return {
+                "grid_xy": torch.randn(16, 2),
+                "action_mask": torch.ones(16),
+                "placed_comp_indices": torch.zeros(10, dtype=torch.int64),
+            }
+
+        def reset(self):
+            self._step = 0
+            self._design["placement"]["positions"] = [None, None]
+            return self._obs(), {}
+
+        def current_design(self):
+            return self._design
+
+        def current_active_index(self):
+            return self._step if self._step < 2 else None
+
+        def current_placed_indices(self):
+            return list(range(self._step))
+
+        def step(self, action):
+            self._design["placement"]["positions"][self._step] = {
+                "component_idx": self._step,
+                "position": [2.0 + self._step * 3.0, 5.0],
+            }
+            self._step += 1
+            done = self._step >= 2
+            return self._obs(), -1.0, done, False, {"costs": {"c_hpwl": 2.0}}
+
+    before = [p.detach().clone() for p in encoder.projections["component"].parameters()]
+    trainer.update(_DesignEnv(), n_steps=4)
+    after = [p.detach().clone() for p in encoder.projections["component"].parameters()]
+    assert any(not torch.allclose(b, a) for b, a in zip(before, after)), (
+        "HeteroPCBEncoder weights did not change during PPO update"
+    )

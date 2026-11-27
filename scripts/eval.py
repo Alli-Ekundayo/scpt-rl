@@ -21,13 +21,13 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import torch
-import yaml
+
+from scpt.utils import load_cfg as _load_cfg, select_device as _select_device
 
 logging.basicConfig(
     level=logging.INFO,
@@ -35,19 +35,6 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("scpt.eval")
-
-
-# ---------------------------------------------------------------------------
-# Config helpers (mirrors train.py)
-# ---------------------------------------------------------------------------
-
-from scpt.utils import dict_to_ns as _dict_to_ns, load_cfg as _load_cfg
-
-
-def _select_device() -> torch.device:
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    return torch.device("cpu")
 
 
 # ---------------------------------------------------------------------------
@@ -90,12 +77,7 @@ def _build_and_load(ckpt_path: str, cfg: SimpleNamespace):
 
     if "encoder_state" in ckpt:
         encoder.load_state_dict(ckpt["encoder_state"])
-    policy_state = ckpt["policy_state"]
-    if "empty_context" in policy_state and "empty_context_k" not in policy_state:
-        old_ec = policy_state.pop("empty_context")
-        policy_state["empty_context_k"] = old_ec.clone()
-        policy_state["empty_context_v"] = old_ec.clone()
-    policy.load_state_dict(policy_state)
+    policy.load_state_dict(ckpt["policy_state"])
     value_heads.load_state_dict(ckpt["value_heads_state"])
 
     lambdas = ckpt.get("lambdas", {})
@@ -185,7 +167,14 @@ def eval_episode(policy, encoder, env, d: int, pair_dim: int) -> dict[str, Any]:
     }
 
 
-def eval_bc(policy, board_paths: list[str], cfg: SimpleNamespace, model_d: int, model_pair_dim: int) -> float | None:
+def eval_bc(
+    policy,
+    board_paths: list[str],
+    cfg: SimpleNamespace,
+    model_d: int,
+    model_pair_dim: int,
+    encoder=None,
+) -> float | None:
     """Compute BC eval loss under expert supervision (teacher forcing).
 
     Note: BC loss measures distance from expert actions along expert trajectories,
@@ -205,7 +194,7 @@ def eval_bc(policy, board_paths: list[str], cfg: SimpleNamespace, model_d: int, 
         dataset = BCDataset(board_paths=board_paths, cfg=bc_cfg)
         if len(dataset) == 0:
             return None
-        return eval_bc_loss(policy, dataset, bc_cfg)
+        return eval_bc_loss(policy, dataset, bc_cfg, encoder=encoder)
     except Exception as e:
         logger.warning("BC eval failed: %s", e)
         return None
@@ -242,7 +231,7 @@ def main(argv: list[str] | None = None) -> dict:
     # BC eval loss.
     bc_loss = None
     if args.boards:
-        bc_loss = eval_bc(policy, args.boards, cfg, model_d, model_pair_dim)
+        bc_loss = eval_bc(policy, args.boards, cfg, model_d, model_pair_dim, encoder=encoder)
         if bc_loss is not None:
             logger.info("BC eval loss: %.4f", bc_loss)
 
@@ -257,6 +246,7 @@ def main(argv: list[str] | None = None) -> dict:
             env_cfg = EnvConfig(
                 grid_resolution_mm=cfg.env.grid_resolution_mm,
                 min_spacing_mm=cfg.env.min_spacing_mm,
+                spread_shaping_weight=getattr(cfg.env, "spread_shaping_weight", 0.1),
             )
             for board_path in args.boards:
                 board_ep_rewards = []

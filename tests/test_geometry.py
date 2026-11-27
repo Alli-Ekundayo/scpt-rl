@@ -1,7 +1,6 @@
 """Python tests for geometry primitives exposed by pcb_parser."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pcb_parser

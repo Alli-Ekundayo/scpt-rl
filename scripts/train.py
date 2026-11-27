@@ -21,15 +21,19 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import math
-import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import torch
-import yaml
+
+from scpt.utils import (
+    load_cfg as _load_cfg,
+    ns_to_dict as _ns_to_dict,
+    select_device as _select_device,
+    validate_cfg,
+)
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -40,13 +44,6 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("scpt.train")
-
-
-# ---------------------------------------------------------------------------
-# Config helpers
-# ---------------------------------------------------------------------------
-
-from scpt.utils import dict_to_ns as _dict_to_ns, load_cfg as _load_cfg, ns_to_dict as _ns_to_dict
 
 
 # ---------------------------------------------------------------------------
@@ -81,14 +78,6 @@ def build_models(cfg: SimpleNamespace):
         sum(p.numel() for p in value_heads.parameters()),
     )
     return encoder, policy, value_heads
-
-
-def _select_device() -> torch.device:
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
 
 
 def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
@@ -145,14 +134,7 @@ def load_checkpoint(
     if "encoder_state" in ckpt and encoder is not None:
         encoder.load_state_dict(ckpt["encoder_state"])
 
-    policy_state = ckpt["policy_state"]
-    if "empty_context" in policy_state and "empty_context_k" not in policy_state:
-        old_ec = policy_state.pop("empty_context")
-        policy_state["empty_context_k"] = old_ec.clone()
-        policy_state["empty_context_v"] = old_ec.clone()
-        logger.info("Migrated legacy 'empty_context' to ('empty_context_k', 'empty_context_v')")
-
-    policy.load_state_dict(policy_state)
+    policy.load_state_dict(ckpt["policy_state"])
     value_heads.load_state_dict(ckpt["value_heads_state"])
     for k, v in ckpt.get("lambdas", {}).items():
         dual_updater._lambdas[k] = v
@@ -167,7 +149,13 @@ def load_checkpoint(
 # Phase 1: BC warm-start
 # ---------------------------------------------------------------------------
 
-def run_bc_phase(policy: torch.nn.Module, cfg: SimpleNamespace, use_wandb: bool, log_path: Path | None = None) -> None:
+def run_bc_phase(
+    policy: torch.nn.Module,
+    cfg: SimpleNamespace,
+    use_wandb: bool,
+    log_path: Path | None = None,
+    encoder: torch.nn.Module | None = None,
+) -> None:
     """Behavioural-cloning warm-start phase."""
     from scpt.training.bc_pretrain import BCDataset, bc_pretrain, eval_bc_loss
 
@@ -189,9 +177,9 @@ def run_bc_phase(policy: torch.nn.Module, cfg: SimpleNamespace, use_wandb: bool,
     dataset = BCDataset(board_paths=board_paths, cfg=bc_cfg)
     logger.info("BC dataset: %d episodes, %d steps", len(dataset), len(dataset.all_steps()))
 
-    bc_pretrain(policy, dataset, bc_cfg)
+    bc_pretrain(policy, dataset, bc_cfg, encoder=encoder)
 
-    val_loss = eval_bc_loss(policy, dataset, bc_cfg)
+    val_loss = eval_bc_loss(policy, dataset, bc_cfg, encoder=encoder)
     logger.info("BC complete. eval_loss=%.4f", val_loss)
     if log_path is not None:
         _append_jsonl(log_path, {"iter": 0, "bc/eval_loss": val_loss, "phase": "bc"})
@@ -328,7 +316,7 @@ def run_ppo_phase(
                     _bc_cfg = _build_bc_cfg(cfg)
                     _bc_ds = BCDataset(board_paths=bc_board_paths, cfg=_bc_cfg)
                     if len(_bc_ds) > 0:
-                        _bc_loss = _eval_bc_loss(policy, _bc_ds, _bc_cfg)
+                        _bc_loss = _eval_bc_loss(policy, _bc_ds, _bc_cfg, encoder=encoder)
                         _append_jsonl(log_path, {
                             "iter": outer_iter + 1,
                             "bc/eval_loss": _bc_loss,
@@ -358,6 +346,7 @@ def _build_envs(board_paths: list[str], cfg: SimpleNamespace):
             min_spacing_mm=cfg.env.min_spacing_mm,
             expert_cut_cost=getattr(cfg.env, "expert_cut_cost", 1.0),
             infeasible_penalty=getattr(cfg.env, "infeasible_penalty", 100.0),
+            spread_shaping_weight=getattr(cfg.env, "spread_shaping_weight", 0.1),
         )
         envs = []
         for p in board_paths:
@@ -408,7 +397,6 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     cfg = _load_cfg(args.config)
-    from scpt.utils import validate_cfg
     validate_cfg(cfg, [
         "model.d", "model.pair_dim", "model.n_heads", "model.n_layers",
         "ppo.clip_eps", "ppo.gamma", "ppo.gae_lambda", "ppo.sigma",
@@ -420,7 +408,7 @@ def main(argv: list[str] | None = None) -> None:
     run_dir = Path(args.run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     log_path = run_dir / "log.jsonl"
-    if log_path.exists():
+    if log_path.exists() and not args.resume:
         log_path.unlink()
 
     device = _select_device()
@@ -447,7 +435,7 @@ def main(argv: list[str] | None = None) -> None:
 
     if not args.ppo_only:
         logger.info("=== Phase 1: BC warm-start ===")
-        run_bc_phase(policy, cfg, use_wandb, log_path=log_path)
+        run_bc_phase(policy, cfg, use_wandb, log_path=log_path, encoder=encoder)
 
     if not args.bc_only:
         logger.info("=== Phase 2: PPO-EAL fine-tuning ===")

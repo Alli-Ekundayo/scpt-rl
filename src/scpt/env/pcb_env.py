@@ -15,9 +15,8 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import gymnasium as gym
 import numpy as np
@@ -150,10 +149,12 @@ class PcbPlacementEnv(gym.Env):
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         super().reset(seed=seed)
-        import copy
-        # Reload fresh JSON so each episode starts from the expert placement.
-        design_json = self._initial_json
-        design = copy.deepcopy(json.loads(self._initial_json))
+        # Reload fresh JSON and clear expert positions so each episode starts
+        # with an unplaced board (no expert-position leakage into masks/costs/encoder).
+        design = json.loads(self._initial_json)
+        n_comps = len(design.get("components", []))
+        design["placement"]["positions"] = [None] * n_comps
+        design_json = json.dumps(design)
         placement_order = design["placement"]["placement_order"]
         self.state = _EnvState(
             design_json=design_json,
@@ -200,7 +201,6 @@ class PcbPlacementEnv(gym.Env):
         st.design_json = json.dumps(st.design)
 
         # Compute costs.
-        bounds = st.design["board"]["bounds"]
         costs = self._compute_costs(active_ref_des, bounds)
 
         # Check infeasibility for next step.
@@ -239,19 +239,19 @@ class PcbPlacementEnv(gym.Env):
 
     def current_design(self) -> dict:
         if self.state is None:
-            raise RuntimeError("step() called before reset()")
+            raise RuntimeError("current_design() called before reset()")
         return self.state.design
 
     def current_active_index(self) -> int | None:
         if self.state is None:
-            raise RuntimeError("step() called before reset()")
+            raise RuntimeError("current_active_index() called before reset()")
         if self.state.step_idx >= len(self.state.placement_order):
             return None
         return self.state.placement_order[self.state.step_idx]
 
     def current_placed_indices(self) -> list[int]:
         if self.state is None:
-            raise RuntimeError("step() called before reset()")
+            raise RuntimeError("current_placed_indices() called before reset()")
         return list(self.state.placement_order[: self.state.step_idx])
 
     # ------------------------------------------------------------------
@@ -274,8 +274,6 @@ class PcbPlacementEnv(gym.Env):
         * ``c_spread``: measures how clustered the placed components are.
           It equals ``max(0, 1 - normalised_spread)``, where
           ``normalised_spread = (std_x + std_y) / board_diagonal``.
-          Value 0 = perfectly spread (good); value 1 = all components at
-          exactly the same point (worst case).  Only meaningful once ≥ 2
           Value 0 = perfectly spread (good); value 1 = all components at
           exactly the same point (worst case).  Only meaningful once ≥ 2
           components are placed; returns 0.0 on the first step (nothing to
