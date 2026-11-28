@@ -6,9 +6,15 @@ placements already in the design (positions recorded by the engineer), iterated
 in the area-descending cluster order defined by `training.data`.
 
 BC minimises cross-entropy loss: -log π(a_expert | s_t) where a_expert is the
-grid cell closest to the expert's component position. If the expert cell is
-illegal (DRC-masked), we log a warning and skip that step rather than training
-on infeasible supervision.
+grid cell closest to the expert's component position. The action mask is the
+*same* mask the RL env uses (`pcb_env.compute_action_mask`) and the episode
+follows the env's `placement_order`, so BC and PPO share one action space. If
+the expert cell is illegal under that mask, we skip that step (but still
+advance the episode state) rather than training on infeasible supervision.
+
+Diagnostics: each step stores `n_legal`; `uniform_bc_loss(dataset)` returns
+mean ln(n_legal), the loss of a uniform-random policy. A BC loss that is not
+clearly below this baseline means the policy has learned nothing.
 
 Usage::
 
@@ -89,8 +95,11 @@ class BCDataset:
         if not components:
             return None
 
-        cluster_ids = functional_clusters(design)
-        order = area_descending_cluster_order(design, cluster_ids)
+        # Follow the env's placement order so BC states match PPO states.
+        order = list(design.get("placement", {}).get("placement_order") or [])
+        if not order:
+            cluster_ids = functional_clusters(design)
+            order = area_descending_cluster_order(design, cluster_ids)
         bounds = design.get("board", {}).get("bounds", {"x": 0, "y": 0, "w": 100, "h": 100})
         res = self.cfg.grid_resolution_mm
         W = max(1, int(bounds["w"] / res))
@@ -105,8 +114,15 @@ class BCDataset:
         grid_xy = torch.from_numpy(np.stack([xx.ravel(), yy.ravel()], axis=-1).astype(np.float32))
 
         # Simulate the episode step-by-step, extracting expert actions.
-        from scpt.model.gnn_encoder import build_node_features
+        from scpt.model.gnn_encoder import build_node_features, placed_positions_xy
         from scpt.training.data import build_pair_features
+        from scpt.env.pcb_env import compute_action_mask
+
+        # compute_action_mask reads design["placement"]["positions"]; give it
+        # the progressive (partially placed) view below.
+        min_spacing = float(getattr(self.cfg, "min_spacing_mm", 0.2))
+        n_skipped = 0
+        n_unmasked_expert = 0
 
         expert_positions = design.get("placement", {}).get("positions", [None] * len(components))
         progressive_positions: list[dict | None] = [None] * len(components)
@@ -142,16 +158,29 @@ class BCDataset:
             cy = max(0, min(H - 1, cy))
             expert_action = cy * W + cx
 
-            # Simple action mask: mark already-placed cells as illegal.
-            action_mask = torch.ones(grid_cells)
+            # Same overlap/clearance/border mask as the RL env, plus exact
+            # occupancy of already-placed cells (guards out-of-bounds expert
+            # coords that clamp to the same border cell).
+            try:
+                action_mask = torch.from_numpy(
+                    compute_action_mask(step_design, comp_idx, H, W, res, min_spacing)
+                )
+            except Exception as exc:  # malformed fixture dicts in tests
+                logger.debug("BC: compute_action_mask failed (%s); using occupancy mask", exc)
+                action_mask = torch.ones(grid_cells)
             for cell_idx in placed_cells:
                 if 0 <= cell_idx < grid_cells:
                     action_mask[cell_idx] = 0.0
 
-            # Check if expert cell is legal.
-            if action_mask[expert_action] < 0.5:
-                logger.warning(
-                    "BC: %s/%s expert cell %d is infeasible (DRC-masked); skipping step",
+            # Skip if the expert cell is genuinely occupied by an earlier
+            # component.  If it was only blocked by conservative grid rounding
+            # (border margin / unrotated AABB / top-vs-bottom layer), keep the
+            # env mask everywhere else and allow the expert cell so dense boards
+            # (e.g. Blixten) don't lose most of their BC supervision.
+            if expert_action in placed_cells:
+                n_skipped += 1
+                logger.debug(
+                    "BC: %s/%s expert cell %d already occupied; skipping step",
                     board_path_str, ref_des, expert_action,
                 )
                 # Still advance the episode state.
@@ -159,6 +188,9 @@ class BCDataset:
                 placed_comp_indices.append(comp_idx)
                 placed_cells.add(expert_action)
                 continue
+            if action_mask[expert_action] < 0.5:
+                action_mask[expert_action] = 1.0
+                n_unmasked_expert += 1
 
             # Build real progressive node features and live pair features (no future leakage).
             node_features = build_node_features(step_design)
@@ -184,10 +216,12 @@ class BCDataset:
                 "F_pair": F_pair,
                 "grid_xy": grid_xy,
                 "action_mask": action_mask,
+                "placed_xy": placed_positions_xy(step_design, placed_comp_indices),
             }
             steps.append({
                 "obs": obs,
                 "expert_action": expert_action,
+                "n_legal": int((action_mask > 0.5).sum().item()),
                 "board_path": board_path_str,
                 "ref_des": ref_des,
             })
@@ -195,6 +229,11 @@ class BCDataset:
             placed_comp_indices.append(comp_idx)
             placed_cells.add(expert_action)
 
+        if n_skipped or n_unmasked_expert:
+            logger.info(
+                "BC: %s — %d steps kept (%d skipped as cell collision, %d expert cells relaxed from conservative margin)",
+                board_path_str, len(steps), n_skipped, n_unmasked_expert,
+            )
         return BCEpisode(steps=steps) if steps else None
 
     def __len__(self) -> int:
@@ -254,8 +293,11 @@ def bc_loss(
     F_pair = obs["F_pair"].to(device=device)
     grid_xy = obs["grid_xy"].to(device=device)
     action_mask = obs["action_mask"].to(device=device)
+    placed_xy = obs.get("placed_xy")
+    if placed_xy is not None:
+        placed_xy = placed_xy.to(device=device)
 
-    logits = policy(z_star, Z_placed, F_pair, grid_xy, action_mask)
+    logits = policy(z_star, Z_placed, F_pair, grid_xy, action_mask, placed_xy=placed_xy)
     return torch.nn.functional.cross_entropy(logits.unsqueeze(0), expert_action.unsqueeze(0))
 
 
@@ -263,12 +305,21 @@ def bc_loss(
 # Main pretraining function
 # ---------------------------------------------------------------------------
 
+def uniform_bc_loss(dataset: BCDataset) -> float:
+    """Mean ln(#legal cells): the BC loss of a uniform-random policy."""
+    import math
+
+    steps = dataset.all_steps()
+    vals = [math.log(max(1, s["n_legal"])) for s in steps if "n_legal" in s]
+    return sum(vals) / len(vals) if vals else float("nan")
+
+
 def bc_pretrain(
     policy: nn.Module,
     dataset: BCDataset,
     cfg: Any,
     encoder: nn.Module | None = None,
-) -> None:
+) -> list[float]:
     """Train the policy (and optional encoder) to imitate expert placements.
 
     Args:
@@ -277,13 +328,19 @@ def bc_pretrain(
         cfg: SimpleNamespace with fields:
             - epochs (int): number of epochs over the full dataset
             - lr (float): learning rate
+            - bc_batch_size (int, optional, default 32)
             (other fields ignored)
         encoder: optional HeteroPCBEncoder trained jointly with `policy`.
+
+    Returns:
+        Per-epoch mean training loss (so callers can log / sanity-check it).
     """
     steps = dataset.all_steps()
     if not steps:
         logger.warning("BCDataset is empty — skipping BC pretraining")
-        return
+        return []
+    history: list[float] = []
+    baseline = uniform_bc_loss(dataset)
 
     params = list(policy.parameters())
     if encoder is not None:
@@ -312,7 +369,12 @@ def bc_pretrain(
             n += len(batch_indices)
         
         avg = epoch_loss / n if n > 0 else 0.0
-        logger.debug("BC epoch %d/%d: avg_loss=%.4f", epoch + 1, cfg.epochs, avg)
+        history.append(avg)
+        logger.info(
+            "BC epoch %d/%d: train_loss=%.4f (uniform baseline %.4f)",
+            epoch + 1, cfg.epochs, avg, baseline,
+        )
+    return history
 
 
 def eval_bc_loss(

@@ -57,11 +57,11 @@ ppo:
 
   constraint_budgets:
     c_hpwl: 500.0             # allowed HPWL cost per episode (mm · net-count)
-    c_clearance: 0.0          # clearance cost budget (0 = no violation allowed)
+    c_clearance: 0.002          # per-step overlap/board-area budget (>0: λ can relax once satisfied)
     # c_partition: 1.15       # ≤ 1.15× the expert partition-cut cost
 
   # Dual ascent
-  dual_alpha: 0.01            # λ ascent step size
+  dual_alpha: 1.0            # λ ascent step; phi=j_c-b is O(1e-2), so alpha~1
   dual_ema_decay: 0.9         # EMA smoothing for φ_c before dual update
 
   # Checkpointing + logging

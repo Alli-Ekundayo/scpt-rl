@@ -223,7 +223,7 @@ def _run_policy_rollout(
     import torch
     from scpt.utils import load_cfg
     from scpt.env.pcb_env import PcbPlacementEnv, EnvConfig
-    from scpt.model.gnn_encoder import HeteroPCBEncoder, encode_design
+    from scpt.model.gnn_encoder import HeteroPCBEncoder, encode_design, placed_positions_xy
     from scpt.model.scpt_transformer import SCPTPolicy
     from scpt.training.data import build_pair_features
 
@@ -280,10 +280,11 @@ def _run_policy_rollout(
             else:
                 F = pair_features.to(device)
 
-            grid_xy  = torch.as_tensor(obs["grid_xy"],     dtype=torch.float32, device=device)
-            act_mask = torch.as_tensor(obs["action_mask"], dtype=torch.float32, device=device)
-            logits   = policy(z_star.to(device), Z_placed.to(device), F, grid_xy, act_mask)
-            action   = int(logits.argmax().item())
+            grid_xy   = torch.as_tensor(obs["grid_xy"],     dtype=torch.float32, device=device)
+            act_mask  = torch.as_tensor(obs["action_mask"], dtype=torch.float32, device=device)
+            placed_xy = placed_positions_xy(design, placed_idx).to(device)
+            logits    = policy(z_star.to(device), Z_placed.to(device), F, grid_xy, act_mask, placed_xy=placed_xy)
+            action    = int(logits.argmax().item())
 
             # ── Grid cell → mm (same formula as pcb_env.py step()) ──────────
             bounds = design["board"]["bounds"]

@@ -185,4 +185,73 @@ def test_forward_chunking_equivalence():
             assert torch.allclose(p_u.grad, p_c.grad, atol=1e-4)
 
 
+def test_dist_alpha_raw_finite_at_init():
+    """Regression: inverse softplus for small min_length_scale must not overflow float32."""
+    pol = SCPTPolicy(d=64, pair_dim=14, n_heads=8, n_layers=2, min_length_scale=0.03)
+    for name, p in pol.named_parameters():
+        assert torch.isfinite(p).all(), f"Non-finite parameter {name} at init"
+
+
+def test_placed_xy_affects_logits_and_gradients_flow():
+    """Distance-aware attention uses placed_xy and trains dist_alpha_raw + null_bias."""
+    torch.manual_seed(7)
+    pol = SCPTPolicy(d=32, pair_dim=14, n_heads=4, n_layers=1)
+    L, P = 16, 2
+    z_star = torch.randn(32)
+    Z_placed = torch.randn(P, 32)
+    F_pair = torch.randn(P, 14)
+    grid_xy = torch.stack(
+        torch.meshgrid(torch.linspace(0, 10, 4), torch.linspace(0, 10, 4), indexing="xy"),
+        dim=-1,
+    ).reshape(L, 2)
+    mask = torch.ones(L)
+    xy_a = torch.tensor([[1.0, 1.0], [2.0, 2.0]])
+    xy_b = torch.tensor([[9.0, 9.0], [8.0, 8.0]])
+
+    logits_a = pol(z_star, Z_placed, F_pair, grid_xy, mask, placed_xy=xy_a)
+    logits_b = pol(z_star, Z_placed, F_pair, grid_xy, mask, placed_xy=xy_b)
+    assert torch.isfinite(logits_a).all()
+    assert not torch.allclose(logits_a, logits_b, atol=1e-4)
+
+    loss = logits_a.sum()
+    loss.backward()
+    assert pol.dist_alpha_raw.grad is not None and torch.isfinite(pol.dist_alpha_raw.grad).all()
+    assert pol.null_bias.grad is not None and torch.isfinite(pol.null_bias.grad).all()
+
+
+def test_forward_chunking_equivalence_with_placed_xy_and_kv_mask():
+    """Chunked vs unchunked must match with placed_xy and kv_mask (including all-padded row)."""
+    torch.manual_seed(11)
+    pol_u = SCPTPolicy(d=32, pair_dim=14, n_heads=4, n_layers=1, max_query_tokens=None)
+    pol_c = SCPTPolicy(d=32, pair_dim=14, n_heads=4, n_layers=1, max_query_tokens=64)
+    pol_c.load_state_dict(pol_u.state_dict())
+
+    B, L, P = 3, 64, 3
+    z_star = torch.randn(B, 32)
+    Z_placed = torch.randn(B, P, 32)
+    F_pair = torch.randn(B, P, 14)
+    grid_xy = torch.randn(B, L, 2) * 50.0 + 100.0
+    placed_xy = torch.randn(B, P, 2) * 50.0 + 100.0
+    mask = torch.ones(B, L)
+    mask[:, :5] = 0.0
+    kv_mask = torch.tensor([
+        [False, False, False],
+        [False, True, True],
+        [True, True, True],  # P_j == 0 sample in a padded batch (attends to null key)
+    ])
+
+    lu = pol_u(z_star, Z_placed, F_pair, grid_xy, mask, kv_mask=kv_mask, placed_xy=placed_xy)
+    lc = pol_c(z_star, Z_placed, F_pair, grid_xy, mask, kv_mask=kv_mask, placed_xy=placed_xy)
+    valid = mask > 0.5
+    assert torch.isfinite(lu[valid]).all()
+    assert torch.allclose(lu[valid], lc[valid], atol=1e-5)
+
+    torch.where(valid, lu, torch.zeros_like(lu)).sum().backward()
+    torch.where(valid, lc, torch.zeros_like(lc)).sum().backward()
+    for p_u, p_c in zip(pol_u.parameters(), pol_c.parameters()):
+        if p_u.grad is not None:
+            assert torch.isfinite(p_u.grad).all()
+            assert torch.allclose(p_u.grad, p_c.grad, atol=1e-4)
+
+
 

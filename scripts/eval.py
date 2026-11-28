@@ -91,7 +91,7 @@ def _build_and_load(ckpt_path: str, cfg: SimpleNamespace):
 # ---------------------------------------------------------------------------
 
 def _prepare_obs(env, obs: dict, encoder, d: int, pair_dim: int) -> dict:
-    from scpt.model.gnn_encoder import encode_design
+    from scpt.model.gnn_encoder import encode_design, placed_positions_xy
     from scpt.training.data import build_pair_features
 
     device = next(encoder.parameters()).device
@@ -104,6 +104,7 @@ def _prepare_obs(env, obs: dict, encoder, d: int, pair_dim: int) -> dict:
         prepared["z_star"] = torch.zeros(d, device=device)
         prepared["Z_placed"] = torch.zeros(0, d, device=device)
         prepared["F_pair"] = torch.zeros(0, pair_dim, device=device)
+        prepared["placed_xy"] = torch.zeros(0, 2, device=device)
         return prepared
 
     active_idx = env.current_active_index() if hasattr(env, "current_active_index") else None
@@ -112,6 +113,7 @@ def _prepare_obs(env, obs: dict, encoder, d: int, pair_dim: int) -> dict:
         prepared["z_star"] = torch.zeros(d, device=device)
         prepared["Z_placed"] = torch.zeros(0, d, device=device)
         prepared["F_pair"] = torch.zeros(0, pair_dim, device=device)
+        prepared["placed_xy"] = torch.zeros(0, 2, device=device)
         return prepared
 
     _, z_star, Z_placed = encode_design(design, encoder, active_idx, placed_indices)
@@ -127,30 +129,49 @@ def _prepare_obs(env, obs: dict, encoder, d: int, pair_dim: int) -> dict:
     prepared["z_star"] = z_star.to(device)
     prepared["Z_placed"] = Z_placed.to(device)
     prepared["F_pair"] = F_pair
+    prepared["placed_xy"] = placed_positions_xy(design, placed_indices).to(device)
     return prepared
 
 
 
 @torch.no_grad()
-def _sample_action(policy, obs: dict) -> int:
-    """Greedy-sample action from the policy (eval mode)."""
-    logits = policy(obs["z_star"], obs["Z_placed"], obs["F_pair"], obs["grid_xy"], obs["action_mask"])
-    # Greedy (argmax) for evaluation — no sampling noise.
-    action = int(logits.argmax().item())
-    return action
+def _sample_action(policy, obs: dict, stochastic: bool = False) -> int:
+    """Sample action from the policy (greedy argmax or categorical sample)."""
+    logits = policy(
+        obs["z_star"],
+        obs["Z_placed"],
+        obs["F_pair"],
+        obs["grid_xy"],
+        obs["action_mask"],
+        placed_xy=obs.get("placed_xy"),
+    )
+    if torch.isneginf(logits).all():
+        logits = torch.zeros_like(logits)
+    if stochastic:
+        dist = torch.distributions.Categorical(logits=logits)
+        return int(dist.sample().item())
+    return int(logits.argmax().item())
 
 
-def eval_episode(policy, encoder, env, d: int, pair_dim: int) -> dict[str, Any]:
-    """Run one full episode under greedy rollout. Returns per-episode stats."""
+def eval_episode(
+    policy,
+    encoder,
+    env,
+    d: int,
+    pair_dim: int,
+    stochastic: bool = False,
+) -> dict[str, Any]:
+    """Run one full episode under greedy or stochastic rollout. Returns per-episode stats."""
     obs, _ = env.reset()
     obs = _prepare_obs(env, obs, encoder, d, pair_dim)
     done = False
     total_reward = 0.0
     total_costs: dict[str, float] = {}
     steps = 0
+    info: dict[str, Any] = {}
 
     while not done:
-        action = _sample_action(policy, obs)
+        action = _sample_action(policy, obs, stochastic=stochastic)
         obs, reward, terminated, truncated, info = env.step(action)
         obs = _prepare_obs(env, obs, encoder, d, pair_dim)
         done = terminated or truncated
@@ -161,10 +182,41 @@ def eval_episode(policy, encoder, env, d: int, pair_dim: int) -> dict[str, Any]:
 
     return {
         "reward": total_reward,
+        "mean_step_reward": total_reward / max(steps, 1),
         "steps": steps,
         "costs": total_costs,
         "terminated_normally": not info.get("infeasible", False),
+        "stochastic": stochastic,
     }
+
+
+def eval_bc_details(
+    policy,
+    board_paths: list[str],
+    cfg: SimpleNamespace,
+    model_d: int,
+    model_pair_dim: int,
+    encoder=None,
+) -> tuple[float | None, float | None]:
+    """Compute (BC eval loss, uniform-random baseline) under expert supervision."""
+    try:
+        from scpt.training.bc_pretrain import BCDataset, eval_bc_loss, uniform_bc_loss
+
+        bc_cfg = SimpleNamespace(
+            grid_resolution_mm=cfg.env.grid_resolution_mm,
+            min_spacing_mm=cfg.env.min_spacing_mm,
+            d=model_d,
+            pair_dim=model_pair_dim,
+            epochs=1,
+            lr=1e-3,
+        )
+        dataset = BCDataset(board_paths=board_paths, cfg=bc_cfg)
+        if len(dataset) == 0:
+            return None, None
+        return eval_bc_loss(policy, dataset, bc_cfg, encoder=encoder), uniform_bc_loss(dataset)
+    except Exception as e:
+        logger.warning("BC eval failed: %s", e)
+        return None, None
 
 
 def eval_bc(
@@ -178,26 +230,10 @@ def eval_bc(
     """Compute BC eval loss under expert supervision (teacher forcing).
 
     Note: BC loss measures distance from expert actions along expert trajectories,
-    which differs from the reward/costs obtained during autonomous greedy rollouts.
+    which differs from the reward/costs obtained during autonomous rollouts.
     """
-    try:
-        from scpt.training.bc_pretrain import BCDataset, eval_bc_loss
-
-        bc_cfg = SimpleNamespace(
-            grid_resolution_mm=cfg.env.grid_resolution_mm,
-            min_spacing_mm=cfg.env.min_spacing_mm,
-            d=model_d,
-            pair_dim=model_pair_dim,
-            epochs=1,
-            lr=1e-3,
-        )
-        dataset = BCDataset(board_paths=board_paths, cfg=bc_cfg)
-        if len(dataset) == 0:
-            return None
-        return eval_bc_loss(policy, dataset, bc_cfg, encoder=encoder)
-    except Exception as e:
-        logger.warning("BC eval failed: %s", e)
-        return None
+    loss, _ = eval_bc_details(policy, board_paths, cfg, model_d, model_pair_dim, encoder=encoder)
+    return loss
 
 
 # ---------------------------------------------------------------------------
@@ -209,17 +245,23 @@ def main(argv: list[str] | None = None) -> dict:
     parser.add_argument("--checkpoint", required=True, help="Path to .pt checkpoint")
     parser.add_argument("--config", required=True, help="Path to YAML config file")
     parser.add_argument(
-        "--boards", nargs="+", default=[], metavar="PATH",
-        help="KiCad .kicad_pcb board paths to evaluate on",
+        "--boards", nargs="+", action="extend", default=[], metavar="PATH",
+        help="KiCad .kicad_pcb board paths to evaluate on (defaults to env.board_paths in config)",
     )
     parser.add_argument("--output", default=None, help="Write JSON results to this path")
-    parser.add_argument("--n-episodes", type=int, default=1, help="Episodes per board")
+    parser.add_argument("--n-episodes", type=int, default=2, help="Stochastic (or single-mode) episodes per board")
+    parser.add_argument(
+        "--mode", choices=["both", "greedy", "stochastic"], default="both",
+        help="Evaluation rollout mode (default: both greedy + stochastic)",
+    )
     parser.add_argument("--route", action="store_true", help="Evaluate post-placement routability with pcb_router")
     parser.add_argument("--route-iterations", type=int, default=2, help="Router rip-up iterations (default: 2)")
     parser.add_argument("--route-grid-scale", type=int, default=2, help="Router grid resolution scale (default: 2)")
     args = parser.parse_args(argv)
 
     cfg = _load_cfg(args.config)
+    board_paths = list(args.boards) if args.boards else list(getattr(cfg.env, "board_paths", []))
+
     encoder, policy, value_heads, ckpt_lambdas, constraint_names, model_d, model_pair_dim = _build_and_load(args.checkpoint, cfg)
     policy.eval()
     value_heads.eval()
@@ -228,19 +270,29 @@ def main(argv: list[str] | None = None) -> dict:
     d = model_d
     pair_dim = model_pair_dim
 
-    # BC eval loss.
-    bc_loss = None
-    if args.boards:
-        bc_loss = eval_bc(policy, args.boards, cfg, model_d, model_pair_dim, encoder=encoder)
+    # BC eval loss + uniform-random baseline.
+    bc_loss, bc_uniform = None, None
+    if board_paths:
+        bc_loss, bc_uniform = eval_bc_details(policy, board_paths, cfg, model_d, model_pair_dim, encoder=encoder)
         if bc_loss is not None:
-            logger.info("BC eval loss: %.4f", bc_loss)
+            logger.info("BC eval loss: %.4f (uniform baseline %.4f)", bc_loss, bc_uniform or float("nan"))
 
     # RL episode rollouts.
     board_results = []
     all_rewards: list[float] = []
+    all_step_rewards: list[float] = []
     all_costs: dict[str, list[float]] = {}
+    stoch_all_rewards: list[float] = []
+    stoch_all_step_rewards: list[float] = []
+    stoch_all_costs: dict[str, list[float]] = {}
 
-    if args.boards:
+    run_greedy = args.mode in ("both", "greedy")
+    run_stoch = args.mode in ("both", "stochastic")
+    # Env transitions are deterministic, so 1 greedy episode suffices in "both" mode.
+    n_greedy = 1 if args.mode == "both" else args.n_episodes
+    n_stoch = args.n_episodes if run_stoch else 0
+
+    if board_paths:
         try:
             from scpt.env.pcb_env import PcbPlacementEnv, EnvConfig
             env_cfg = EnvConfig(
@@ -248,30 +300,70 @@ def main(argv: list[str] | None = None) -> dict:
                 min_spacing_mm=cfg.env.min_spacing_mm,
                 spread_shaping_weight=getattr(cfg.env, "spread_shaping_weight", 0.1),
             )
-            for board_path in args.boards:
-                board_ep_rewards = []
+            for board_path in board_paths:
+                board_ep_rewards: list[float] = []
+                board_ep_step_rewards: list[float] = []
                 board_ep_costs: dict[str, list[float]] = {}
+                board_stoch_rewards: list[float] = []
+                board_stoch_step_rewards: list[float] = []
+                board_stoch_costs: dict[str, list[float]] = {}
                 try:
                     env = PcbPlacementEnv(board_path, env_cfg)
-                    for ep_idx in range(args.n_episodes):
-                        ep = eval_episode(policy, encoder, env, d, pair_dim)
-                        board_ep_rewards.append(ep["reward"])
-                        for k, v in ep["costs"].items():
-                            board_ep_costs.setdefault(k, []).append(v)
-                            all_costs.setdefault(k, []).append(v)
-                        all_rewards.append(ep["reward"])
-                        logger.info(
-                            "  %s ep%d: reward=%.3f steps=%d%s",
-                            Path(board_path).name, ep_idx,
-                            ep["reward"], ep["steps"],
-                            "" if ep["terminated_normally"] else " [INFEASIBLE]",
-                        )
-                    board_entry = {
+                    if run_greedy:
+                        for ep_idx in range(n_greedy):
+                            ep = eval_episode(policy, encoder, env, d, pair_dim, stochastic=False)
+                            board_ep_rewards.append(ep["reward"])
+                            board_ep_step_rewards.append(ep["mean_step_reward"])
+                            for k, v in ep["costs"].items():
+                                board_ep_costs.setdefault(k, []).append(v)
+                                all_costs.setdefault(k, []).append(v)
+                            all_rewards.append(ep["reward"])
+                            all_step_rewards.append(ep["mean_step_reward"])
+                            logger.info(
+                                "  %s [greedy ep%d]: return=%.3f step_r=%.3f steps=%d%s",
+                                Path(board_path).name, ep_idx,
+                                ep["reward"], ep["mean_step_reward"], ep["steps"],
+                                "" if ep["terminated_normally"] else " [INFEASIBLE]",
+                            )
+                    if run_stoch:
+                        for ep_idx in range(n_stoch):
+                            ep = eval_episode(policy, encoder, env, d, pair_dim, stochastic=True)
+                            board_stoch_rewards.append(ep["reward"])
+                            board_stoch_step_rewards.append(ep["mean_step_reward"])
+                            for k, v in ep["costs"].items():
+                                board_stoch_costs.setdefault(k, []).append(v)
+                                stoch_all_costs.setdefault(k, []).append(v)
+                            stoch_all_rewards.append(ep["reward"])
+                            stoch_all_step_rewards.append(ep["mean_step_reward"])
+                            if not run_greedy:
+                                board_ep_rewards.append(ep["reward"])
+                                board_ep_step_rewards.append(ep["mean_step_reward"])
+                                for k, v in ep["costs"].items():
+                                    board_ep_costs.setdefault(k, []).append(v)
+                                    all_costs.setdefault(k, []).append(v)
+                                all_rewards.append(ep["reward"])
+                                all_step_rewards.append(ep["mean_step_reward"])
+                            logger.info(
+                                "  %s [stoch  ep%d]: return=%.3f step_r=%.3f steps=%d%s",
+                                Path(board_path).name, ep_idx,
+                                ep["reward"], ep["mean_step_reward"], ep["steps"],
+                                "" if ep["terminated_normally"] else " [INFEASIBLE]",
+                            )
+
+                    board_entry: dict[str, Any] = {
                         "board": board_path,
                         "mean_reward": sum(board_ep_rewards) / len(board_ep_rewards),
+                        "mean_step_reward": sum(board_ep_step_rewards) / len(board_ep_step_rewards),
                         "n_episodes": len(board_ep_rewards),
                         "mean_costs": {k: sum(v) / len(v) for k, v in board_ep_costs.items()},
                     }
+                    if run_stoch:
+                        board_entry["stochastic"] = {
+                            "mean_reward": sum(board_stoch_rewards) / len(board_stoch_rewards),
+                            "mean_step_reward": sum(board_stoch_step_rewards) / len(board_stoch_step_rewards),
+                            "n_episodes": len(board_stoch_rewards),
+                            "mean_costs": {k: sum(v) / len(v) for k, v in board_stoch_costs.items()},
+                        }
                     if args.route:
                         import time
                         try:
@@ -307,17 +399,27 @@ def main(argv: list[str] | None = None) -> dict:
             logger.warning("pcb_parser not available (%s) — skipping RL eval", e)
 
     # Aggregate.
-    results = {
+    results: dict[str, Any] = {
         "checkpoint": args.checkpoint,
-        "n_boards": len(args.boards),
+        "mode": args.mode,
+        "n_boards": len(board_paths),
         "n_episodes_total": len(all_rewards),
         "mean_reward": sum(all_rewards) / len(all_rewards) if all_rewards else None,
+        "mean_step_reward": sum(all_step_rewards) / len(all_step_rewards) if all_step_rewards else None,
         "bc_eval_loss": bc_loss,
+        "bc_uniform_baseline": bc_uniform,
         "checkpoint_lambdas": ckpt_lambdas,
         "constraint_names": constraint_names,
         "mean_costs": {k: sum(v) / len(v) for k, v in all_costs.items()},
         "per_board": board_results,
     }
+    if run_stoch and stoch_all_rewards:
+        results["stochastic"] = {
+            "n_episodes_total": len(stoch_all_rewards),
+            "mean_reward": sum(stoch_all_rewards) / len(stoch_all_rewards),
+            "mean_step_reward": sum(stoch_all_step_rewards) / len(stoch_all_step_rewards),
+            "mean_costs": {k: sum(v) / len(v) for k, v in stoch_all_costs.items()},
+        }
 
     _print_summary(results)
 
@@ -336,12 +438,25 @@ def _print_summary(results: dict) -> None:
     print("SCPT-RL Evaluation Summary")
     print("=" * 60)
     print(f"  Checkpoint   : {results['checkpoint']}")
+    print(f"  Boards       : {results['n_boards']}  (mode={results.get('mode', 'greedy')})")
     if results["mean_reward"] is not None:
-        print(f"  Mean reward  : {results['mean_reward']:.4f}  (n={results['n_episodes_total']})")
+        step_str = (
+            f"  | step={results['mean_step_reward']:.4f}"
+            if results.get("mean_step_reward") is not None else ""
+        )
+        print(f"  Greedy return: {results['mean_reward']:.4f}{step_str}  (n={results['n_episodes_total']})")
+    if results.get("stochastic"):
+        st = results["stochastic"]
+        print(
+            f"  Stoch return : {st['mean_reward']:.4f}  | step={st['mean_step_reward']:.4f}"
+            f"  (n={st['n_episodes_total']})"
+        )
     if results["bc_eval_loss"] is not None:
-        print(f"  BC eval loss : {results['bc_eval_loss']:.4f}")
+        base = results.get("bc_uniform_baseline")
+        base_str = f"  (uniform baseline={base:.4f})" if base is not None else ""
+        print(f"  BC eval loss : {results['bc_eval_loss']:.4f}{base_str}")
     if results["mean_costs"]:
-        print("  Mean costs   :")
+        print("  Mean costs (greedy):")
         for k, v in results["mean_costs"].items():
             print(f"    {k}: {v:.4f}")
     if results["checkpoint_lambdas"]:

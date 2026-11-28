@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import signal
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -157,7 +158,7 @@ def run_bc_phase(
     encoder: torch.nn.Module | None = None,
 ) -> None:
     """Behavioural-cloning warm-start phase."""
-    from scpt.training.bc_pretrain import BCDataset, bc_pretrain, eval_bc_loss
+    from scpt.training.bc_pretrain import BCDataset, bc_pretrain, eval_bc_loss, uniform_bc_loss
 
     board_paths = list(cfg.bc.board_paths) if hasattr(cfg.bc, "board_paths") else []
     if not board_paths:
@@ -177,12 +178,22 @@ def run_bc_phase(
     dataset = BCDataset(board_paths=board_paths, cfg=bc_cfg)
     logger.info("BC dataset: %d episodes, %d steps", len(dataset), len(dataset.all_steps()))
 
-    bc_pretrain(policy, dataset, bc_cfg, encoder=encoder)
+    baseline = uniform_bc_loss(dataset)
+    history = bc_pretrain(policy, dataset, bc_cfg, encoder=encoder) or []
 
     val_loss = eval_bc_loss(policy, dataset, bc_cfg, encoder=encoder)
-    logger.info("BC complete. eval_loss=%.4f", val_loss)
+    logger.info("BC complete. eval_loss=%.4f (uniform-random baseline %.4f)", val_loss, baseline)
+    if val_loss > baseline - 0.1:
+        logger.warning(
+            "BC eval loss %.4f is within 0.1 nats of a uniform-random policy (%.4f) — "
+            "the policy has not learned the expert placements.", val_loss, baseline,
+        )
     if log_path is not None:
-        _append_jsonl(log_path, {"iter": 0, "bc/eval_loss": val_loss, "phase": "bc"})
+        for epoch, tl in enumerate(history):
+            _append_jsonl(log_path, {"bc_epoch": epoch + 1, "bc/train_loss": tl, "phase": "bc_train"})
+        _append_jsonl(log_path, {
+            "iter": 0, "bc/eval_loss": val_loss, "bc/uniform_baseline": baseline, "phase": "bc",
+        })
     if use_wandb:
         try:
             import wandb
@@ -261,14 +272,43 @@ def run_ppo_phase(
     ckpt_interval = getattr(cfg.ppo, "checkpoint_interval", 100)
     log_interval = getattr(cfg.ppo, "log_interval", 10)
 
+    # Wall-clock budget (e.g. Kaggle's 12h session limit).  When it runs out —
+    # or on SIGTERM / Ctrl-C — we save a checkpoint at the current iteration
+    # instead of losing everything since the last periodic checkpoint.
+    max_minutes = getattr(cfg.ppo, "max_runtime_minutes", None)
+    deadline = time.monotonic() + 60.0 * float(max_minutes) if max_minutes else None
+    stop_requested = {"flag": False}
+
+    def _request_stop(signum, _frame):
+        logger.warning("Received signal %s — will checkpoint and stop after this iteration", signum)
+        stop_requested["flag"] = True
+
+    try:
+        signal.signal(signal.SIGTERM, _request_stop)
+    except (ValueError, OSError):  # not in main thread (e.g. notebook)
+        pass
+
+    # BC drift-check dataset is built once and reused at every checkpoint.
+    bc_drift_ds = None
+    bc_drift_cfg = None
+
     logger.info("PPO-EAL: %d outer iters × %d steps/iter", n_iters, n_steps)
 
+    last_iter = start_iter
     for outer_iter in range(start_iter, n_iters):
+        if stop_requested["flag"] or (deadline is not None and time.monotonic() > deadline):
+            logger.warning("Stopping early at iter %d (time budget / signal)", outer_iter)
+            break
         t0 = time.perf_counter()
 
         # Round-robin over envs each outer iter.
         env = envs[outer_iter % len(envs)]
-        diag = trainer.update(env, n_steps=n_steps)
+        try:
+            diag = trainer.update(env, n_steps=n_steps)
+        except KeyboardInterrupt:
+            logger.warning("Interrupted at iter %d — saving checkpoint", outer_iter)
+            break
+        last_iter = outer_iter + 1
 
         elapsed = time.perf_counter() - t0
         reward_mean = diag.get("reward_mean", float("nan"))
@@ -284,10 +324,17 @@ def run_ppo_phase(
             )
 
         if log_path is not None:
+            ep_returns = diag.get("episode_returns", [])
             record = {
                 "iter": outer_iter + 1,
+                # Which board this iteration trained on — rewards are NOT
+                # comparable across boards, so plots should group by this.
+                "board": Path(getattr(env, "board_path", f"env{outer_iter % len(envs)}")).stem,
                 "ppo/reward_mean": reward_mean,
                 "ppo/policy_loss": diag.get("policy_loss", float("nan")),
+                "ppo/value_loss": diag.get("value_loss", float("nan")),
+                "ppo/episode_return_mean": (sum(ep_returns) / len(ep_returns)) if ep_returns else None,
+                "ppo/episodes_completed": len(ep_returns),
             }
             for k, v in phi_c.items():
                 record[f"ppo/phi_c/{k}"] = v
@@ -313,8 +360,11 @@ def run_ppo_phase(
             if bc_board_paths and log_path is not None:
                 try:
                     from scpt.training.bc_pretrain import BCDataset, eval_bc_loss as _eval_bc_loss
-                    _bc_cfg = _build_bc_cfg(cfg)
-                    _bc_ds = BCDataset(board_paths=bc_board_paths, cfg=_bc_cfg)
+                    if bc_drift_ds is None:
+                        bc_drift_cfg = _build_bc_cfg(cfg)
+                        bc_drift_ds = BCDataset(board_paths=bc_board_paths, cfg=bc_drift_cfg)
+                    _bc_cfg = bc_drift_cfg
+                    _bc_ds = bc_drift_ds
                     if len(_bc_ds) > 0:
                         _bc_loss = _eval_bc_loss(policy, _bc_ds, _bc_cfg, encoder=encoder)
                         _append_jsonl(log_path, {
@@ -332,9 +382,15 @@ def run_ppo_phase(
                 except Exception as _bc_e:
                     logger.warning("BC eval loss check failed: %s", _bc_e)
 
-    # Final checkpoint.
-    save_checkpoint(run_dir, encoder, policy, value_heads, trainer.dual_updater, n_iters, cfg)
-    logger.info("PPO-EAL complete.")
+    # Final checkpoint at the iteration actually reached (may be < n_iters
+    # if the time budget ran out or the run was interrupted).
+    final_path = save_checkpoint(run_dir, encoder, policy, value_heads, trainer.dual_updater, last_iter, cfg)
+    try:
+        import shutil
+        shutil.copyfile(final_path, final_path.parent / "latest.pt")
+    except OSError as e:
+        logger.warning("Could not write latest.pt: %s", e)
+    logger.info("PPO-EAL complete (%d/%d iters).", last_iter, n_iters)
 
 
 def _build_envs(board_paths: list[str], cfg: SimpleNamespace):
@@ -367,6 +423,7 @@ def _wandb_log_iter(outer_iter: int, diag: dict) -> None:
         log = {
             "ppo/reward_mean": diag.get("reward_mean", float("nan")),
             "ppo/policy_loss": diag.get("policy_loss", float("nan")),
+            "ppo/value_loss": diag.get("value_loss", float("nan")),
             "iter": outer_iter + 1,
         }
         for k, v in diag.get("phi_c", {}).items():
@@ -394,9 +451,15 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--no-wandb", action="store_true", help="Disable W&B logging")
     parser.add_argument("--bc-only", action="store_true", help="Run BC phase only")
     parser.add_argument("--ppo-only", action="store_true", help="Run PPO phase only (skip BC)")
+    parser.add_argument(
+        "--max-runtime-minutes", type=float, default=None,
+        help="Optional wall-clock budget for PPO phase; saves checkpoint cleanly when reached",
+    )
     args = parser.parse_args(argv)
 
     cfg = _load_cfg(args.config)
+    if args.max_runtime_minutes is not None:
+        cfg.ppo.max_runtime_minutes = args.max_runtime_minutes
     validate_cfg(cfg, [
         "model.d", "model.pair_dim", "model.n_heads", "model.n_layers",
         "ppo.clip_eps", "ppo.gamma", "ppo.gae_lambda", "ppo.sigma",

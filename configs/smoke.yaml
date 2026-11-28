@@ -50,7 +50,7 @@ ppo:
   constraint_budgets:
     c_hpwl: 999.0             # very loose budget for smoke tests
 
-  dual_alpha: 0.01
+  dual_alpha: 1.0
   dual_ema_decay: 0.9
 
   checkpoint_interval: 5

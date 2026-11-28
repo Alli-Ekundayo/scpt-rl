@@ -21,6 +21,7 @@ feature math independently.
 from __future__ import annotations
 
 import hashlib
+import math
 from typing import Any
 
 import torch
@@ -80,7 +81,9 @@ def build_node_features(
 
     v1 features:
     - component: placed flag (1), courtyard half_w (1), courtyard half_h (1),
-      pad count (1), current x/y if placed else 0/0 (2) → 6 dims total.
+      log1p(pad count) (1), current x/y if placed else 0/0 (2) → 6 dims total.
+      x/y are board-normalised to roughly [-1, 1] (isotropic, centred on the
+      board bounds) so the MLP never sees raw mm values in the hundreds.
       Using explicit half-extents instead of a scalar area lets the network
       distinguish aspect ratio (a 10mm×1mm strip vs a 3.2mm×3.2mm square can
       have the same area but need very different neighbourhood contexts).
@@ -98,6 +101,11 @@ def build_node_features(
     nets = design.get("nets", [])
     placement = design.get("placement", {})
     positions = placement.get("positions", [None] * len(components))
+    bounds = design.get("board", {}).get("bounds", {}) or {}
+    bx, by = float(bounds.get("x", 0.0)), float(bounds.get("y", 0.0))
+    bw, bh = float(bounds.get("w", 0.0)), float(bounds.get("h", 0.0))
+    cx0, cy0 = bx + bw / 2.0, by + bh / 2.0
+    pos_scale = max(bw, bh) / 2.0 if max(bw, bh) > 0 else 1.0
 
     # --- Component features ---
     comp_feats = []
@@ -117,10 +125,12 @@ def build_node_features(
         total_pads += n_pads
         if placed:
             x, y = positions[i]["position"]
+            x = (float(x) - cx0) / pos_scale
+            y = (float(y) - cy0) / pos_scale
         else:
             x, y = 0.0, 0.0
-        # 6-dim: placed_flag, half_w, half_h, n_pads, x, y
-        comp_feats.append([1.0 if placed else 0.0, half_w, half_h, float(n_pads), x, y])
+        # 6-dim: placed_flag, half_w, half_h, log1p(n_pads), x_norm, y_norm
+        comp_feats.append([1.0 if placed else 0.0, half_w, half_h, math.log1p(n_pads), x, y])
     comp_tensor = torch.tensor(comp_feats, dtype=torch.float32) if comp_feats else torch.zeros((0, 6))
 
     # --- Pad features ---
@@ -136,7 +146,7 @@ def build_node_features(
     pad_tensor = torch.tensor(pad_feats, dtype=torch.float32) if pad_feats else torch.zeros((0, 4))
 
     # --- Net features ---
-    # role one-hot (signal, power, ground, unknown), pad count, confidence → 6-dim.
+    # role one-hot (signal, power, ground, unknown), log1p(pad count), confidence → 6-dim.
     role_to_idx = {"signal": 0, "power": 1, "ground": 2, "unknown": 3}
     net_feats = []
     for net in nets:
@@ -146,7 +156,7 @@ def build_node_features(
         one_hot[idx] = 1.0
         n_pads = len(net.get("pads", []))
         conf = net.get("role_confidence", 0.1)
-        net_feats.append(one_hot + [float(n_pads), conf])
+        net_feats.append(one_hot + [math.log1p(n_pads), conf])
     net_tensor = torch.tensor(net_feats, dtype=torch.float32) if net_feats else torch.zeros((0, 6))
 
     return {
@@ -210,6 +220,23 @@ def encode_design(
         Z_placed: (P, d) embeddings for already placed components.
     """
     return encode_node_features(build_node_features(design), encoder, active_idx, placed_indices)
+
+
+def placed_positions_xy(design: dict[str, Any], placed_indices: list[int]) -> torch.Tensor:
+    """(P, 2) raw board coordinates (mm) of the given placed components.
+
+    Same frame as the env's ``grid_xy`` so the policy can normalise both with
+    one board frame.  Components without a recorded position map to (0, 0)
+    — callers only pass indices that are actually placed.
+    """
+    positions = design.get("placement", {}).get("positions", [])
+    out = torch.zeros((len(placed_indices), 2), dtype=torch.float32)
+    for row, idx in enumerate(placed_indices):
+        if 0 <= idx < len(positions) and positions[idx] is not None:
+            px, py = positions[idx].get("position", (0.0, 0.0))
+            out[row, 0] = float(px)
+            out[row, 1] = float(py)
+    return out
 
 
 def _hash_float(s: str) -> float:

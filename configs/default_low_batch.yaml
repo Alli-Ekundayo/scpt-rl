@@ -83,10 +83,10 @@ ppo:
     # - c_partition             # deferred until pcb_parser exposes partition-cut
 
   constraint_budgets:
-    c_clearance: 0.0
+    c_clearance: 0.002
     # c_partition: 1.15
 
-  dual_alpha: 0.01
+  dual_alpha: 1.0
   dual_ema_decay: 0.9
 
   checkpoint_interval: 100

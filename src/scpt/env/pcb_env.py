@@ -81,6 +81,59 @@ def _get_component_half_extents(comp: dict, res: float, margin_cells: int) -> tu
     return half_w, half_h
 
 
+def compute_action_mask(
+    design: dict,
+    active_comp_idx: int,
+    H: int,
+    W: int,
+    res: float,
+    min_spacing_mm: float,
+) -> np.ndarray:
+    """Overlap + clearance mask over the placement grid (1 = legal).
+
+    For each already-placed component (``positions[i] is not None``), masks
+    all grid cells covered by its bounding box plus a ``min_spacing_mm``
+    clearance margin.  Also masks the border band where centring the active
+    component would push its footprint past a board edge.
+
+    Pure function of the design dict so the env and BC pretraining share it.
+    """
+    mask = np.ones(H * W, dtype=np.float32)
+    mask_2d = mask.reshape(H, W)
+    margin_cells = max(1, int(math.ceil(min_spacing_mm / res)))
+    board_bounds = design["board"]["bounds"]
+
+    # Guard 1: active component's own footprint vs. board boundary.
+    active_comp = design["components"][active_comp_idx]
+    a_half_w, a_half_h = _get_component_half_extents(active_comp, res, margin_cells)
+    # On diminutive boards / test fixtures, clamp boundary exclusion
+    # to ensure the active component is not 100% locked out from the center.
+    a_half_h = min(a_half_h, max(0, (H - 1) // 2))
+    a_half_w = min(a_half_w, max(0, (W - 1) // 2))
+    if a_half_h > 0:
+        mask_2d[:a_half_h, :] = 0.0
+        mask_2d[H - a_half_h :, :] = 0.0
+    if a_half_w > 0:
+        mask_2d[:, :a_half_w] = 0.0
+        mask_2d[:, W - a_half_w :] = 0.0
+
+    for i, p in enumerate(design["placement"]["positions"]):
+        if p is None or i == active_comp_idx:
+            continue
+        pos = p["position"]
+        cx = int((pos[0] - board_bounds["x"]) / res)
+        cy = int((pos[1] - board_bounds["y"]) / res)
+        comp = design["components"][i]
+        half_w, half_h = _get_component_half_extents(comp, res, margin_cells)
+        r_min = max(0, cy - half_h)
+        r_max = min(H, cy + half_h + 1)
+        c_min = max(0, cx - half_w)
+        c_max = min(W, cx + half_w + 1)
+        mask_2d[r_min:r_max, c_min:c_max] = 0.0
+
+    return mask_2d.ravel()
+
+
 @dataclass
 class _EnvState:
     """Mutable per-episode state."""
@@ -323,64 +376,23 @@ class PcbPlacementEnv(gym.Env):
     def _compute_mask(self, active_ref_des: str) -> np.ndarray:
         """Overlap + clearance mask over the placement grid.
 
-        For each already-placed component, masks all grid cells covered by
-        its bounding box plus a `min_spacing_mm` clearance margin.  Falls
-        back to the clearance margin alone when component bounds are not
-        available in the design dict.
+        Thin wrapper around :func:`compute_action_mask` (shared with BC
+        pretraining so expert supervision uses the exact same action space).
         """
-        mask = np.ones(self.H * self.W, dtype=np.float32)
-        mask_2d = mask.reshape(self.H, self.W)
-        res = self.cfg.grid_resolution_mm
-        margin_cells = max(1, int(math.ceil(self.cfg.min_spacing_mm / res)))
-        board_bounds = self.state.design["board"]["bounds"]
         active_order_idx = (
             self.state.step_idx
             if self.state.step_idx < len(self.state.placement_order)
             else 0
         )
         active_comp_idx = self.state.placement_order[active_order_idx]
-
-        # ------------------------------------------------------------------ #
-        # Guard 1: active component's own footprint vs. board boundary.       #
-        #                                                                      #
-        # Zero out the border band where centering the active component       #
-        # would push its extent past a board edge.                            #
-        # ------------------------------------------------------------------ #
-        active_comp = self.state.design["components"][active_comp_idx]
-        a_half_w, a_half_h = _get_component_half_extents(active_comp, res, margin_cells)
-
-        # On diminutive boards / test fixtures, clamp boundary exclusion
-        # to ensure the active component is not 100% locked out from the center.
-        a_half_h = min(a_half_h, max(0, (self.H - 1) // 2))
-        a_half_w = min(a_half_w, max(0, (self.W - 1) // 2))
-
-        # Zero out the border band
-        if a_half_h > 0:
-            mask_2d[:a_half_h, :] = 0.0
-            mask_2d[self.H - a_half_h :, :] = 0.0
-        if a_half_w > 0:
-            mask_2d[:, :a_half_w] = 0.0
-            mask_2d[:, self.W - a_half_w :] = 0.0
-
-        for i, p in enumerate(self.state.design["placement"]["positions"]):
-            if p is None or i == active_comp_idx:
-                continue
-            pos = p["position"]
-            cx = int((pos[0] - board_bounds["x"]) / res)
-            cy = int((pos[1] - board_bounds["y"]) / res)
-
-            # Determine half-extents in grid cells.
-            comp = self.state.design["components"][i]
-            half_w, half_h = _get_component_half_extents(comp, res, margin_cells)
-
-            # Mask rectangular region around placed component.
-            r_min = max(0, cy - half_h)
-            r_max = min(self.H, cy + half_h + 1)
-            c_min = max(0, cx - half_w)
-            c_max = min(self.W, cx + half_w + 1)
-            mask_2d[r_min:r_max, c_min:c_max] = 0.0
-
-        return mask_2d.ravel()
+        return compute_action_mask(
+            self.state.design,
+            active_comp_idx,
+            self.H,
+            self.W,
+            self.cfg.grid_resolution_mm,
+            self.cfg.min_spacing_mm,
+        )
 
     def _build_obs(self) -> dict[str, np.ndarray]:
         st = self.state

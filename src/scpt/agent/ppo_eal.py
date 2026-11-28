@@ -36,7 +36,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
-from scpt.model.gnn_encoder import build_node_features, encode_design, encode_node_features
+from scpt.model.gnn_encoder import build_node_features, encode_design, encode_node_features, placed_positions_xy
 
 logger = logging.getLogger(__name__)
 
@@ -287,6 +287,14 @@ class PPOEALTrainer:
         self.device = device or next(policy.parameters()).device
         self.buffer = RolloutBuffer(constraint_names=list(cfg.constraint_names))
         self._last_obs: dict | None = None
+        # Per-env in-progress episode state, keyed by id(env).  Lets episodes
+        # longer than n_steps (e.g. a 259-component board with n_steps=128)
+        # actually be completed across successive rollouts instead of being
+        # reset — and therefore truncated to the same first n_steps
+        # components — on every call.
+        self._env_carry: dict[int, dict] = {}
+        # Completed-episode returns from the most recent rollout (diagnostics).
+        self._episode_returns: list[float] = []
 
         # Lazy import to avoid circular deps.
         from scpt.agent.lagrangian import MomentumDualUpdater
@@ -326,25 +334,37 @@ class PPOEALTrainer:
     def collect_rollout(self, env, n_steps: int) -> None:
         """Run the policy for up to n_steps steps, storing to buffer.
 
-        Resets the env at start if the buffer is empty. Continues an
-        in-progress episode if the buffer already has data.
+        If this env has an episode in progress from a previous call (because
+        the episode is longer than ``n_steps``), it is continued rather than
+        reset.  The rollout boundary is a truncation, not a termination, so
+        GAE bootstraps from V(s_T) as usual.
         """
         self.buffer.clear()
-        obs, _ = env.reset()
-        obs = self._prepare_obs(env, obs)
+        self._episode_returns = []
+        carry = self._env_carry.pop(id(env), None)
+        if carry is not None:
+            raw_obs = carry["raw_obs"]
+            ep_return = carry["ep_return"]
+        else:
+            raw_obs, _ = env.reset()
+            ep_return = 0.0
+        # Re-prepare so cached embeddings come from the current encoder.
+        obs = self._prepare_obs(env, raw_obs)
         done = False
         for _ in range(n_steps):
             if done:
-                obs, _ = env.reset()
-                obs = self._prepare_obs(env, obs)
+                raw_obs, _ = env.reset()
+                obs = self._prepare_obs(env, raw_obs)
                 done = False
+                ep_return = 0.0
 
             action, log_prob = self._sample_action(obs)
             value = self._compute_value(obs)
-            next_obs, reward, terminated, truncated, info = env.step(action)
-            next_obs = self._prepare_obs(env, next_obs)
+            next_raw_obs, reward, terminated, truncated, info = env.step(action)
+            next_obs = self._prepare_obs(env, next_raw_obs)
             done = terminated or truncated
             costs = info.get("costs", {})
+            ep_return += float(reward)
 
             self.buffer.add(
                 obs=obs,
@@ -355,8 +375,13 @@ class PPOEALTrainer:
                 costs=costs,
                 done=done,
             )
+            if done:
+                self._episode_returns.append(ep_return)
             obs = next_obs
+            raw_obs = next_raw_obs
         self._last_obs = obs
+        if not done:
+            self._env_carry[id(env)] = {"raw_obs": raw_obs, "ep_return": ep_return}
 
     def update(self, env, n_steps: int) -> dict:
         """Collect rollout, run PPO-EAL update, return diagnostics."""
@@ -371,8 +396,9 @@ class PPOEALTrainer:
     def _sample_action(self, obs: dict) -> tuple[int, torch.Tensor]:
         """Sample an action from the policy. Returns (action_int, log_prob)."""
         z_star, Z_placed, F_pair, grid_xy, action_mask = self._get_policy_inputs(obs)
+        placed_xy = self._get_placed_xy(obs, Z_placed.shape[0])
 
-        logits = self.policy(z_star, Z_placed, F_pair, grid_xy, action_mask)
+        logits = self.policy(z_star, Z_placed, F_pair, grid_xy, action_mask, placed_xy=placed_xy)
         if torch.isneginf(logits).all():
             # Infeasible state: all actions masked to -inf.
             # Avoid Categorical([-inf, ...]) which produces 0/0 = NaN.
@@ -469,6 +495,7 @@ class PPOEALTrainer:
                 "action_mask": prepared["action_mask"].cpu(),
                 "grid_xy": prepared["grid_xy"].cpu(),
                 "F_pair": F_pair.cpu(),
+                "placed_xy": placed_positions_xy(design, placed_indices),
                 "placed_comp_indices": prepared["placed_comp_indices"].cpu(),
             }
         else:
@@ -490,6 +517,16 @@ class PPOEALTrainer:
             elif isinstance(value, (float, int, bool)):
                 prepared[key] = torch.tensor(value)
         return prepared
+
+    def _get_placed_xy(self, obs: dict, P: int) -> torch.Tensor | None:
+        """Placed-component board coordinates (P, 2) on device, or None."""
+        placed_xy = obs.get("placed_xy")
+        if placed_xy is None:
+            return None
+        placed_xy = torch.as_tensor(placed_xy, dtype=torch.float32, device=self.device)
+        if placed_xy.shape[0] != P:
+            return None
+        return placed_xy
 
     def _get_policy_inputs(self, obs: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Extract and prepare policy inputs from observation.
@@ -682,8 +719,17 @@ class PPOEALTrainer:
             j_c = float((costs_tensor * legal_flags).sum() / legal_count)
             j_c_pi_k[name] = j_c
             budget = self.cfg.constraint_budgets.get(name, 0.0)
-            c_adv_legal_mean = float((c_advs * legal_flags).sum() / legal_count)
-            phi = j_c + (1.0 / (1.0 - gamma)) * c_adv_legal_mean - budget
+            # Dual signal: measured per-step cost minus budget.
+            #
+            # The previous estimator, j_c + (1/(1-gamma)) * mean(A_c) - b,
+            # multiplied the cost critic's *bias* by 1/(1-gamma) = 100.  Under
+            # the current policy the true mean advantage is ~0, so that term
+            # carried no information about constraint satisfaction — in the
+            # Kaggle run it made up >99% of phi and drove lambda up linearly
+            # even while eval clearance cost was exactly 0.  The policy-side
+            # constraint gradient still uses A_c (below); only the dual ascent
+            # signal is changed here.
+            phi = j_c - budget
             phi_c_estimates[name] = phi
 
         # Pre-normalize constraint advantages for policy gradient.
@@ -700,11 +746,16 @@ class PPOEALTrainer:
             # Take std only over entries corresponding to legal actions.
             c_adv_legal = c_adv_raw[legal_mask]
             if c_adv_legal.numel() > 1:
+                c_adv_mean = c_adv_legal.mean()
                 c_adv_std = c_adv_legal.std().clamp(min=1e-6)
             else:
+                c_adv_mean = torch.tensor(0.0, device=self.device)
                 c_adv_std = torch.tensor(1.0, device=self.device)
-            # Divide the full vector; illegal entries remain zero after masking.
-            c_advs_norm_dict[cname] = c_adv_raw / c_adv_std
+            # Centre + scale over legal entries (same treatment as reward
+            # advantages); illegal entries are re-zeroed afterwards.  Without
+            # centring, a biased cost critic adds a baseline-free REINFORCE
+            # term that just pushes down every sampled action.
+            c_advs_norm_dict[cname] = ((c_adv_raw - c_adv_mean) / c_adv_std) * legal_flags
 
         num_constraints = max(len(self.cfg.constraint_names), 1)
 
@@ -718,6 +769,7 @@ class PPOEALTrainer:
 
         total_policy_loss = 0.0
         total_value_loss = 0.0
+        n_minibatches = 0
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -741,6 +793,7 @@ class PPOEALTrainer:
                 batch_masks = []
                 batch_actions_list = []
                 batch_graph_readouts = []
+                batch_placed_xy = []
                 max_P = 0
                 
                 for i_tensor in idx:
@@ -785,6 +838,7 @@ class PPOEALTrainer:
                     batch_grid_xys.append(grid_xy)
                     batch_masks.append(mask)
                     batch_actions_list.append(self.buffer.actions[i])
+                    batch_placed_xy.append(self._get_placed_xy(obs_i, Z_placed.shape[0]))
                     max_P = max(max_P, Z_placed.shape[0])
 
                     g = Z_v.mean(dim=0) if Z_v.shape[0] > 0 else torch.zeros(self.cfg.d, device=self.device)
@@ -799,24 +853,33 @@ class PPOEALTrainer:
                 
                 # Pad variable-size Z_placed and F_pair
                 kv_mask_batch = None
+                placed_xy_batch = None
+                have_xy = all(x is not None for x in batch_placed_xy)
                 if max_P > 0:
                     Z_padded = []
                     F_padded = []
+                    XY_padded = []
                     kv_mask_list = []
-                    for zp, fp in zip(batch_Z_placed, batch_F_pairs):
+                    for zp, fp, xy in zip(batch_Z_placed, batch_F_pairs, batch_placed_xy):
                         P_j = zp.shape[0]
                         pad_len = max_P - P_j
                         if pad_len > 0:
                             zp = torch.nn.functional.pad(zp, (0, 0, 0, pad_len))
                             fp = torch.nn.functional.pad(fp, (0, 0, 0, pad_len))
+                            if have_xy:
+                                xy = torch.nn.functional.pad(xy, (0, 0, 0, pad_len))
                         Z_padded.append(zp)
                         F_padded.append(fp)
+                        if have_xy:
+                            XY_padded.append(xy)
                         m = torch.zeros(max_P, dtype=torch.bool, device=self.device)
                         m[P_j:] = True
                         kv_mask_list.append(m)
                     Z_placed_batch = torch.stack(Z_padded)
                     F_pair_batch = torch.stack(F_padded)
                     kv_mask_batch = torch.stack(kv_mask_list)
+                    if have_xy:
+                        placed_xy_batch = torch.stack(XY_padded)
                     # If all samples have same P, no masking needed
                     if not kv_mask_batch.any():
                         kv_mask_batch = None
@@ -825,8 +888,9 @@ class PPOEALTrainer:
                     F_pair_batch = torch.zeros(batch_size, 0, self.cfg.pair_dim, device=self.device)
                 
                 # ---- Batched policy forward ----
-                logits = self.policy(z_star_batch, Z_placed_batch, F_pair_batch, 
-                                     grid_xy_batch, mask_batch, kv_mask=kv_mask_batch)
+                logits = self.policy(z_star_batch, Z_placed_batch, F_pair_batch,
+                                     grid_xy_batch, mask_batch, kv_mask=kv_mask_batch,
+                                     placed_xy=placed_xy_batch)
                 if torch.isneginf(logits).all(dim=-1).any():
                     infeasible_rows = torch.isneginf(logits).all(dim=-1, keepdim=True)
                     logits = torch.where(infeasible_rows, torch.zeros_like(logits), logits)
@@ -840,17 +904,26 @@ class PPOEALTrainer:
                     torch.clamp(ratios, 1.0 - self.cfg.clip_eps, 1.0 + self.cfg.clip_eps) * advs,
                 )
                 
-                # Constraint penalty
+                # Constraint penalty: PPO-clipped surrogate on cost advantages
+                # (pessimistic for costs => max instead of min), weighted by λ.
                 constraint_pen = torch.zeros(batch_size, device=self.device)
                 for cname in self.cfg.constraint_names:
                     c_adv = c_advs_norm_dict[cname][idx]
-                    constraint_pen = constraint_pen + lambdas[cname] * ratios * c_adv
+                    c_surr = torch.maximum(
+                        ratios * c_adv,
+                        torch.clamp(ratios, 1.0 - self.cfg.clip_eps, 1.0 + self.cfg.clip_eps) * c_adv,
+                    )
+                    constraint_pen = constraint_pen + lambdas[cname] * c_surr
                 constraint_pen = constraint_pen / num_constraints
-                
-                policy_loss = (-surr + constraint_pen).mean()
 
-                batch_policy_surr = surr.sum().item()
-                batch_constraint_pen = constraint_pen.sum().item()
+                # Normalise by (1 + mean λ) so the policy objective stays O(1)
+                # however large λ gets (standard PPO-Lagrangian scaling).
+                # Without this, λ ≈ 48 made the cost term ~48x the reward term
+                # and — after grad-norm clipping — starved the reward signal.
+                lam_scale = 1.0 + sum(float(v) for v in lambdas_float.values()) / num_constraints
+                policy_loss = ((-surr + constraint_pen) / lam_scale).mean()
+
+                n_minibatches += 1
 
                 # ---- Batched value forward ----
                 # g_batch is (B, d) pre-pooled graph readouts
@@ -863,20 +936,18 @@ class PPOEALTrainer:
 
                 # Single backward pass so shared encoder activations are traversed once
                 (policy_loss + total_v_loss).backward()
-                batch_value_loss = total_v_loss.item() * batch_size
-                
-                # Gradient clipping
-                all_params = list(self.policy.parameters()) + list(self.value_heads.parameters())
+
+                # Clip policy, critics, and encoder separately so large critic
+                # MSE spikes cannot scale down policy gradients.
+                torch.nn.utils.clip_grad_norm_(self.policy.parameters(), max_norm=0.5)
+                torch.nn.utils.clip_grad_norm_(self.value_heads.parameters(), max_norm=0.5)
                 if self.encoder is not None:
-                    all_params += list(self.encoder.parameters())
-                torch.nn.utils.clip_grad_norm_(all_params, max_norm=0.5)
-                
+                    torch.nn.utils.clip_grad_norm_(self.encoder.parameters(), max_norm=0.5)
+
                 self.optimizer.step()
-                
-                with torch.no_grad():
-                    effective_loss = (-batch_policy_surr + batch_constraint_pen) / batch_size
-                    total_policy_loss += float(effective_loss)
-                    total_value_loss += float(batch_value_loss / batch_size)
+
+                total_policy_loss += float(policy_loss.item())
+                total_value_loss += float(total_v_loss.item())
 
         # ------------------------------------------------------------------
         # Dual update (once per outer iteration)
@@ -897,7 +968,10 @@ class PPOEALTrainer:
                 name: float((constraint_advs_dict[name] * legal_flags).sum() / legal_count)
                 for name in self.cfg.constraint_names
             },
-            "policy_loss": float(total_policy_loss),
-            "value_loss": float(total_value_loss),
+            # Means over all PPO minibatches (previously these were sums over
+            # epochs * minibatches, inflating the plotted scale ~32x).
+            "policy_loss": float(total_policy_loss / max(n_minibatches, 1)),
+            "value_loss": float(total_value_loss / max(n_minibatches, 1)),
             "lambdas": self.dual_updater.lambdas,
+            "episode_returns": list(self._episode_returns),
         }

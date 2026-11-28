@@ -399,3 +399,88 @@ def test_encoder_receives_gradients_during_ppo_update():
     assert any(not torch.allclose(b, a) for b, a in zip(before, after)), (
         "HeteroPCBEncoder weights did not change during PPO update"
     )
+
+
+def test_dual_phi_uses_raw_cost_minus_budget_not_critic_bias():
+    """phi_c must equal j_c - budget (not amplified 1/(1-gamma) * critic bias)."""
+    torch.manual_seed(0)
+    policy = _make_policy()
+    vh = _make_value_heads(constraint_names=["c_clearance"])
+    cfg = _default_cfg(
+        constraint_names=["c_clearance"],
+        constraint_budgets={"c_clearance": 0.002},
+        gamma=0.99,
+        epochs=1,
+        minibatch_size=4,
+    )
+    trainer = PPOEALTrainer(policy, vh, cfg)
+    obs = {
+        "z_star": torch.randn(32),
+        "Z_placed": torch.zeros(0, 32),
+        "F_pair": torch.zeros(0, 4),
+        "grid_xy": torch.randn(16, 2),
+        "action_mask": torch.ones(16),
+    }
+    # Deliberately give a badly biased cost critic (predicting -10 while true cost is 0.005).
+    for t in range(8):
+        trainer.buffer.add(
+            obs=obs,
+            action=t % 16,
+            log_prob=torch.tensor(-2.7),
+            reward=-0.5,
+            value={"reward": torch.tensor(0.0), "c_clearance": torch.tensor(-10.0)},
+            costs={"c_clearance": 0.005},
+            done=(t == 7),
+        )
+    diag = trainer._ppo_eal_update()
+    # j_c = 0.005, budget = 0.002 => phi_c = 0.003 (NOT ~1000 from critic bias!).
+    assert abs(diag["j_c"]["c_clearance"] - 0.005) < 1e-6
+    assert abs(diag["phi_c"]["c_clearance"] - 0.003) < 1e-6
+
+
+def test_policy_loss_is_mean_and_bounded_at_large_lambda():
+    """Policy loss must stay O(1) even when lambda is large (rescaled by 1 + mean(lambda))."""
+    torch.manual_seed(1)
+    policy = _make_policy()
+    vh = _make_value_heads(constraint_names=["c_hpwl"])
+    cfg = _default_cfg(
+        constraint_names=["c_hpwl"],
+        constraint_budgets={"c_hpwl": 0.05},
+        epochs=4,
+        minibatch_size=4,
+    )
+    trainer = PPOEALTrainer(policy, vh, cfg)
+    trainer.dual_updater._lambdas["c_hpwl"] = 50.0
+    env = FakeEnv(n_comps=8, grid_cells=16, d=32, pair_dim=4)
+    diag = trainer.update(env, n_steps=16)
+    assert math.isfinite(diag["policy_loss"])
+    assert abs(diag["policy_loss"]) < 10.0, (
+        f"Expected O(1) mean policy_loss at lambda=50, got {diag['policy_loss']}"
+    )
+
+
+def test_long_episode_continues_across_rollouts():
+    """When episode length > n_steps, consecutive rollouts continue the episode instead of resetting."""
+    torch.manual_seed(2)
+    policy = _make_policy()
+    vh = _make_value_heads(constraint_names=["c_hpwl"])
+    cfg = _default_cfg(constraint_names=["c_hpwl"], constraint_budgets={"c_hpwl": 1.0}, epochs=1, minibatch_size=4)
+    trainer = PPOEALTrainer(policy, vh, cfg)
+
+    class _CountingEnv(FakeEnv):
+        def __init__(self):
+            super().__init__(n_comps=10, grid_cells=16, d=32, pair_dim=4)
+            self.reset_count = 0
+
+        def reset(self, seed=None, options=None):
+            self.reset_count += 1
+            return super().reset(seed=seed, options=options)
+
+    env = _CountingEnv()
+    d1 = trainer.update(env, n_steps=4)  # steps 1..4 of ep 1
+    d2 = trainer.update(env, n_steps=4)  # steps 5..8 of ep 1
+    d3 = trainer.update(env, n_steps=4)  # steps 9..10 (completes ep 1) + steps 1..2 of ep 2
+    assert env.reset_count == 2, f"Expected 2 resets across 12 steps (ep len 10), got {env.reset_count}"
+    assert len(d1["episode_returns"]) == 0
+    assert len(d2["episode_returns"]) == 0
+    assert len(d3["episode_returns"]) == 1

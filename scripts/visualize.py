@@ -113,24 +113,102 @@ def _extract_series(records: list[dict], key: str) -> tuple[list[int], list[floa
 # Individual plot functions
 # ---------------------------------------------------------------------------
 
-def plot_reward_curve(records: list[dict], out_dir: Path) -> Path:
-    """Plot episode reward mean vs outer iteration."""
+def plot_reward_curve(records: list[dict], out_dir: Path) -> Path | None:
+    """Plot per-step reward mean vs outer iteration (grouped by board when logged)."""
     _apply_style()
     iters, rewards = _extract_series(records, "ppo/reward_mean")
     if not iters:
         logger.warning("No ppo/reward_mean data found in log — skipping reward curve")
         return None
 
-    fig, ax = plt.subplots(figsize=(9, 4))
-    ax.plot(iters, rewards, color=_PALETTE[0], label="Mean Episode Reward")
-    _add_ema_line(ax, iters, rewards, color=_PALETTE[1], label="EMA (α=0.05)")
+    # Group by board if the log records which board each iteration trained on.
+    by_board: dict[str, tuple[list[int], list[float]]] = {}
+    for rec in records:
+        if "ppo/reward_mean" in rec and "iter" in rec and rec.get("board"):
+            try:
+                it = int(rec["iter"])
+                val = float(rec["ppo/reward_mean"])
+            except (ValueError, TypeError):
+                continue
+            xs, ys = by_board.setdefault(str(rec["board"]), ([], []))
+            xs.append(it)
+            ys.append(val)
+
+    fig, ax = plt.subplots(figsize=(10, 4.5))
+    if by_board:
+        for i, board_name in enumerate(sorted(by_board)):
+            xs, ys = by_board[board_name]
+            color = _PALETTE[i % len(_PALETTE)]
+            ax.plot(xs, ys, color=color, alpha=0.35, linewidth=1.0)
+            if len(ys) >= 2:
+                _add_ema_line(ax, xs, ys, color=color, alpha_ema=0.15, label=board_name)
+            else:
+                ax.scatter(xs, ys, color=color, label=board_name)
+        ax.set_title("SCPT-RL — Per-Step Reward over Training (by Board)")
+        ax.legend(fontsize=8, ncol=2)
+    else:
+        ax.plot(iters, rewards, color=_PALETTE[0], label="Mean Per-Step Reward")
+        _add_ema_line(ax, iters, rewards, color=_PALETTE[1], label="EMA (α=0.05)")
+        ax.set_title("SCPT-RL — Per-Step Reward over Training")
+        ax.legend()
+
     ax.set_xlabel("Outer Iteration")
-    ax.set_ylabel("Episode Reward")
-    ax.set_title("SCPT-RL — Episode Reward over Training")
-    ax.legend()
+    ax.set_ylabel("Per-Step Reward (mean)")
     ax.grid(True, alpha=0.4)
     fig.tight_layout()
     out = out_dir / "reward_curve.png"
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    logger.info("Saved %s", out)
+    return out
+
+
+def plot_episode_return_curve(records: list[dict], out_dir: Path) -> Path | None:
+    """Plot completed-episode return vs outer iteration (grouped by board when logged)."""
+    _apply_style()
+    by_board: dict[str, tuple[list[int], list[float]]] = {}
+    all_xs, all_ys = [], []
+    for rec in records:
+        val = rec.get("ppo/episode_return_mean")
+        if val is None or "iter" not in rec:
+            continue
+        try:
+            it = int(rec["iter"])
+            fv = float(val)
+        except (ValueError, TypeError):
+            continue
+        all_xs.append(it)
+        all_ys.append(fv)
+        if rec.get("board"):
+            xs, ys = by_board.setdefault(str(rec["board"]), ([], []))
+            xs.append(it)
+            ys.append(fv)
+
+    if not all_xs:
+        return None
+
+    fig, ax = plt.subplots(figsize=(10, 4.5))
+    if by_board:
+        for i, board_name in enumerate(sorted(by_board)):
+            xs, ys = by_board[board_name]
+            color = _PALETTE[i % len(_PALETTE)]
+            ax.plot(xs, ys, color=color, alpha=0.35, linewidth=1.0)
+            if len(ys) >= 2:
+                _add_ema_line(ax, xs, ys, color=color, alpha_ema=0.15, label=board_name)
+            else:
+                ax.scatter(xs, ys, color=color, label=board_name)
+        ax.legend(fontsize=8, ncol=2)
+    else:
+        ax.plot(all_xs, all_ys, color=_PALETTE[0], label="Episode Return")
+        _add_ema_line(ax, all_xs, all_ys, color=_PALETTE[1], label="EMA (α=0.05)")
+        ax.legend()
+
+    ax.set_xlabel("Outer Iteration")
+    ax.set_ylabel("Completed Episode Return")
+    ax.set_title("SCPT-RL — Completed Episode Return over Training")
+    ax.grid(True, alpha=0.4)
+    fig.tight_layout()
+    out = out_dir / "episode_return_curve.png"
     fig.savefig(out, dpi=150)
     plt.close(fig)
     logger.info("Saved %s", out)
@@ -201,13 +279,12 @@ def plot_phi_c_curve(records: list[dict], out_dir: Path) -> Path | None:
 
 
 def plot_j_c_breakdown(records: list[dict], out_dir: Path) -> Path | None:
-    """Plot j_c (raw per-step cost mean) and c_adv_mean (GAE advantage mean)
+    """Plot j_c (raw per-step cost mean) and c_adv_mean (critic diagnostic)
     separately per constraint.
 
-    phi_c = j_c + (1/(1-gamma)) * c_adv_mean - budget.
-    Plotting these two components side-by-side immediately shows whether
-    phi_c is driven by real constraint violations (large j_c) or by a
-    noisy / unconverged constraint critic (large c_adv_mean with small j_c).
+    Dual ascent uses phi_c = j_c - budget; c_adv_mean is logged separately as
+    a critic-calibration diagnostic (should approach 0 as the cost critic
+    converges).
     """
     _apply_style()
     constraint_keys = sorted({
@@ -265,9 +342,9 @@ def plot_policy_loss(records: list[dict], out_dir: Path) -> Path | None:
         return None
 
     fig, ax = plt.subplots(figsize=(9, 4))
-    ax.plot(iters, losses, color=_PALETTE[3], label="Policy Loss (PPO-EAL)")
+    ax.plot(iters, losses, color=_PALETTE[3], label="Policy Loss (PPO-EAL, mean/minibatch)")
     ax.set_xlabel("Outer Iteration")
-    ax.set_ylabel("Loss")
+    ax.set_ylabel("Mean Minibatch Loss")
     ax.set_title("SCPT-RL — Policy (PPO-EAL) Loss over Training")
     ax.legend()
     ax.grid(True, alpha=0.4)
@@ -280,26 +357,31 @@ def plot_policy_loss(records: list[dict], out_dir: Path) -> Path | None:
 
 
 def plot_bc_loss_curve(records: list[dict], out_dir: Path) -> Path | None:
-    """Plot BC eval loss over training.
+    """Plot BC pretraining loss per epoch (when logged) and PPO-phase BC drift.
 
-    Two series are distinguished:
-    - **BC pretraining** (``phase='bc'``): the single post-warm-start eval,
-      always at iter 0.  Appears as a star marker.
-    - **PPO-phase drift** (``phase='ppo'``): per-checkpoint BC eval recorded
-      by train.py at every ``checkpoint_interval`` during PPO.  Appears as a
-      solid line so you can watch the policy drift away from (or back toward)
-      the expert over the course of RL fine-tuning.
-
-    If only the pretraining point is present the plot still renders, but a
-    warning is emitted so a visually identical-across-runs plot is immediately
-    distinguishable from genuinely missing data.
+    Also overlays the uniform-random baseline ln(#legal cells) when recorded
+    in the log so it is immediately clear whether BC beat random guessing.
     """
     _apply_style()
 
-    # Split records by phase so we can style them separately.
+    train_epochs, train_losses = [], []
     bc_iters, bc_losses = [], []
     ppo_iters, ppo_losses = [], []
+    uniform_baseline: float | None = None
+
     for rec in records:
+        if "bc/uniform_baseline" in rec and rec["bc/uniform_baseline"] is not None:
+            try:
+                uniform_baseline = float(rec["bc/uniform_baseline"])
+            except (ValueError, TypeError):
+                pass
+        if rec.get("phase") == "bc_train" and "bc/train_loss" in rec and "bc_epoch" in rec:
+            try:
+                train_epochs.append(int(rec["bc_epoch"]))
+                train_losses.append(float(rec["bc/train_loss"]))
+            except (ValueError, TypeError):
+                pass
+            continue
         if "bc/eval_loss" not in rec or "iter" not in rec:
             continue
         try:
@@ -311,29 +393,29 @@ def plot_bc_loss_curve(records: list[dict], out_dir: Path) -> Path | None:
             ppo_iters.append(it)
             ppo_losses.append(loss)
         else:
-            # phase == "bc" or absent (legacy single-point entry)
             bc_iters.append(it)
             bc_losses.append(loss)
 
-    if not bc_iters and not ppo_iters:
+    if not train_epochs and not bc_iters and not ppo_iters:
         return None
 
-    if ppo_iters:
-        logger.info(
-            "BC loss curve: %d pretraining point(s) + %d PPO-phase drift point(s)",
-            len(bc_iters), len(ppo_iters),
-        )
+    if train_epochs:
+        fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(13, 4.2))
+        ax_l.plot(train_epochs, train_losses, color=_PALETTE[0], marker="o", markersize=3, label="BC train loss")
+        if uniform_baseline is not None:
+            ax_l.axhline(
+                uniform_baseline, color="#f78166", linestyle="--", linewidth=1.2,
+                label=f"Uniform-random baseline ({uniform_baseline:.2f})",
+            )
+        ax_l.set_xlabel("BC Epoch")
+        ax_l.set_ylabel("Cross-Entropy Loss (BC)")
+        ax_l.set_title("BC Warm-Start Training Loss")
+        ax_l.legend()
+        ax_l.grid(True, alpha=0.4)
+        ax = ax_r
     else:
-        logger.warning(
-            "bc_loss_curve: only the frozen BC-pretraining point is present in the log "
-            "(iter=0, loss=%.4f). PPO-phase drift measurements will appear once the next "
-            "checkpoint fires. The plot will look identical to previous runs until then.",
-            bc_losses[0] if bc_losses else float("nan"),
-        )
+        fig, ax = plt.subplots(figsize=(9, 4))
 
-    fig, ax = plt.subplots(figsize=(9, 4))
-
-    # PPO-phase drift — primary time-series
     if ppo_iters:
         ax.plot(
             ppo_iters, ppo_losses,
@@ -342,17 +424,21 @@ def plot_bc_loss_curve(records: list[dict], out_dir: Path) -> Path | None:
         )
         _add_ema_line(ax, ppo_iters, ppo_losses, color=_PALETTE[1], label="EMA (α=0.05)")
 
-    # BC pretraining anchor — single star
     if bc_iters:
         ax.scatter(
             bc_iters, bc_losses,
             color=_PALETTE[2], marker="*", s=120, zorder=5,
             label=f"BC pretraining eval (iter 0, loss={bc_losses[0]:.4f})",
         )
+    if uniform_baseline is not None:
+        ax.axhline(
+            uniform_baseline, color="#f78166", linestyle="--", linewidth=1.2,
+            label=f"Uniform-random baseline ({uniform_baseline:.2f})",
+        )
 
     ax.set_xlabel("Outer PPO Iteration")
     ax.set_ylabel("Cross-Entropy Loss (BC)")
-    ax.set_title("SCPT-RL — BC Eval Loss: pretraining anchor + PPO drift")
+    ax.set_title("BC Eval Loss: pretraining anchor + PPO drift")
     ax.legend()
     ax.grid(True, alpha=0.4)
     fig.tight_layout()
@@ -364,9 +450,9 @@ def plot_bc_loss_curve(records: list[dict], out_dir: Path) -> Path | None:
 
 
 def _prepare_viz_obs(env, obs: dict, encoder, d: int, pair_dim: int) -> dict:
-    """Build complete policy inputs (z_star, Z_placed, F_pair) for visualization rollouts."""
+    """Build complete policy inputs (z_star, Z_placed, F_pair, placed_xy) for visualization rollouts."""
     import torch
-    from scpt.model.gnn_encoder import encode_design
+    from scpt.model.gnn_encoder import encode_design, placed_positions_xy
     from scpt.training.data import build_pair_features
 
     prepared = dict(obs)
@@ -385,14 +471,17 @@ def _prepare_viz_obs(env, obs: dict, encoder, d: int, pair_dim: int) -> dict:
                 F_pair[:, :cols] = pair_features[:, :cols]
         else:
             F_pair = pair_features
+        placed_xy = placed_positions_xy(design, placed_indices)
     else:
         z_star = torch.zeros(d)
         Z_placed = torch.zeros(len(placed_indices), d)
         F_pair = torch.zeros(len(placed_indices), pair_dim)
+        placed_xy = torch.zeros(len(placed_indices), 2)
 
     prepared["z_star"] = z_star
     prepared["Z_placed"] = Z_placed
     prepared["F_pair"] = F_pair
+    prepared["placed_xy"] = placed_xy
     return prepared
 
 
@@ -403,6 +492,7 @@ def plot_placement_heatmap(
     out_dir: Path,
     n_episodes: int = 10,
     encoder=None,
+    stochastic: bool = False,
 ) -> Path | None:
     """Run n_episodes rollouts and heatmap where components get placed."""
     import torch
@@ -453,8 +543,14 @@ def plot_placement_heatmap(
                 F_pair = obs["F_pair"]
                 grid_xy = torch.as_tensor(obs["grid_xy"], dtype=torch.float32)
                 action_mask = torch.as_tensor(obs["action_mask"], dtype=torch.float32)
-                logits = policy(z_star, Z_placed, F_pair, grid_xy, action_mask)
-                action = int(logits.argmax().item())
+                placed_xy = obs.get("placed_xy")
+                logits = policy(z_star, Z_placed, F_pair, grid_xy, action_mask, placed_xy=placed_xy)
+                if torch.isneginf(logits).all():
+                    logits = torch.zeros_like(logits)
+                if stochastic:
+                    action = int(torch.distributions.Categorical(logits=logits).sample().item())
+                else:
+                    action = int(logits.argmax().item())
                 row, col = action // W, action % W
                 if 0 <= row < H and 0 <= col < W:
                     counts[row, col] += 1
@@ -481,8 +577,9 @@ def plot_placement_heatmap(
         interpolation="nearest",
     )
     fig.colorbar(im, ax=ax1, label="Placement count")
+    mode_tag = "stochastic" if stochastic else "greedy"
     ax1.set_title(
-        f"Placement Density Heatmap\n({n_episodes} ep · {Path(board_path).name})",
+        f"Placement Density Heatmap\n({n_episodes} ep · {mode_tag} · {Path(board_path).name})",
         fontsize=11,
     )
     ax1.set_xlabel("Grid Column (X)")
@@ -557,6 +654,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--board", default=None, help="Board path for heatmap")
     parser.add_argument("--heatmap-episodes", type=int, default=10,
                         help="Episodes per heatmap rollout (default: 10)")
+    parser.add_argument("--stochastic", action="store_true",
+                        help="Sample actions stochastically in placement heatmap instead of argmax")
     args = parser.parse_args(argv)
 
     out_dir = Path(args.out_dir)
@@ -567,6 +666,7 @@ def main(argv: list[str] | None = None) -> None:
         records = load_log(args.log_json)
         logger.info("Loaded %d log records from %s", len(records), args.log_json)
         plot_reward_curve(records, out_dir)
+        plot_episode_return_curve(records, out_dir)
         plot_lambda_curve(records, out_dir)
         plot_phi_c_curve(records, out_dir)
         plot_j_c_breakdown(records, out_dir)
@@ -609,7 +709,15 @@ def main(argv: list[str] | None = None) -> None:
             encoder.load_state_dict(ckpt["encoder_state"])
             encoder.eval()
 
-        plot_placement_heatmap(policy, args.board, cfg, out_dir, n_episodes=args.heatmap_episodes, encoder=encoder)
+        plot_placement_heatmap(
+            policy,
+            args.board,
+            cfg,
+            out_dir,
+            n_episodes=args.heatmap_episodes,
+            encoder=encoder,
+            stochastic=args.stochastic,
+        )
 
     logger.info("All plots written to %s/", out_dir)
 
