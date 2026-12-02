@@ -29,7 +29,11 @@ class EnvConfig:
     grid_resolution_mm: float = 0.5
     min_spacing_mm: float = 0.2
     expert_cut_cost: float = 1.0
-    infeasible_penalty: float = 100.0
+    # Penalty applied when the mask leaves 0 legal cells (episode terminates).
+    # Kept O(15) rather than 100 so rare deadlocks stay commensurate with
+    # episode returns (-2 to -50) instead of injecting 1000x MSE outliers into
+    # the reward critic.
+    infeasible_penalty: float = 15.0
     w_orient: float = 1.0
     w_decap: float = 1.0
     w_therm: float = 1.0
@@ -48,8 +52,26 @@ class EnvConfig:
     spread_shaping_weight: float = 0.1
 
 
+def _mask_margin_cells(min_spacing_mm: float, res: float) -> int:
+    """Grid-cell padding derived from `min_spacing_mm`.
+
+    Uses `floor(min_spacing_mm / res)` instead of `max(1, ceil(...))`: when
+    `min_spacing_mm < res` (e.g. 0.2 mm on a 0.5 mm grid), forcing a 1-cell
+    margin adds +1.0 mm to every footprint's width and height, inflating small
+    passives by >10x and making dense boards like Blixten >190% masked (nearly
+    100% infeasible).  Sub-cell spacing is enforced continuously via the
+    Lagrangian `c_clearance` cost.
+    """
+    return max(0, int(math.floor(min_spacing_mm / max(res, 1e-6))))
+
+
 def _get_component_half_extents(comp: dict, res: float, margin_cells: int) -> tuple[int, int]:
     """Derive half-width and half-height (in grid cells) for a component footprint.
+
+    Masks only cells whose centres actually lie within the footprint's half-
+    extents (`floor(span / (2 * res))`) plus `margin_cells`.  Because callers
+    slice `[c - half : c + half + 1]`, even `half == 0` always masks the centre
+    cell so two components can never collide on the same cell.
 
     Tries:
     1. Courtyard polygon AABB.
@@ -62,8 +84,8 @@ def _get_component_half_extents(comp: dict, res: float, margin_cells: int) -> tu
         ys = [pt[1] for pt in courtyard_pts]
         cyd_w = max(xs) - min(xs)
         cyd_h = max(ys) - min(ys)
-        half_w = max(1, int(math.ceil(cyd_w / (2.0 * res)))) + margin_cells
-        half_h = max(1, int(math.ceil(cyd_h / (2.0 * res)))) + margin_cells
+        half_w = int(math.floor(cyd_w / (2.0 * res))) + margin_cells
+        half_h = int(math.floor(cyd_h / (2.0 * res))) + margin_cells
         return half_w, half_h
 
     pads = comp.get("footprint", {}).get("pads", [])
@@ -72,8 +94,8 @@ def _get_component_half_extents(comp: dict, res: float, margin_cells: int) -> tu
     if pxs and pys:
         pad_w = (max(pxs) - min(pxs)) + 0.5
         pad_h = (max(pys) - min(pys)) + 0.5
-        half_w = max(1, int(math.ceil(pad_w / (2.0 * res)))) + margin_cells
-        half_h = max(1, int(math.ceil(pad_h / (2.0 * res)))) + margin_cells
+        half_w = int(math.floor(pad_w / (2.0 * res))) + margin_cells
+        half_h = int(math.floor(pad_h / (2.0 * res))) + margin_cells
         return half_w, half_h
 
     half_w = 1 + margin_cells
@@ -100,7 +122,7 @@ def compute_action_mask(
     """
     mask = np.ones(H * W, dtype=np.float32)
     mask_2d = mask.reshape(H, W)
-    margin_cells = max(1, int(math.ceil(min_spacing_mm / res)))
+    margin_cells = _mask_margin_cells(min_spacing_mm, res)
     board_bounds = design["board"]["bounds"]
 
     # Guard 1: active component's own footprint vs. board boundary.

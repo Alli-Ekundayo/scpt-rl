@@ -28,15 +28,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any
+import copy
 import json
 import logging
 
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 
 from scpt.model.gnn_encoder import build_node_features, encode_design, encode_node_features, placed_positions_xy
+from scpt.model.value_heads import CRITIC_CONTEXT_DIM, build_critic_context
 
 logger = logging.getLogger(__name__)
 
@@ -206,6 +209,8 @@ class RolloutBuffer:
     # Critically: masks and grid coordinates stored at the moment of collection.
     action_masks: list[torch.Tensor] = field(default_factory=list)
     grid_xys: list[torch.Tensor] = field(default_factory=list)
+    # Optional frozen BC reference log-probabilities (CPU float16, shape (L,))
+    ref_log_probs: list[torch.Tensor | None] = field(default_factory=list)
 
     def add(
         self,
@@ -216,6 +221,7 @@ class RolloutBuffer:
         value: dict[str, torch.Tensor],
         costs: dict[str, float],
         done: bool,
+        ref_log_prob: torch.Tensor | None = None,
     ) -> None:
         self.obs_list.append(obs)
         self.actions.append(action)
@@ -227,6 +233,7 @@ class RolloutBuffer:
         # Store mask and grid_xy from obs — captured consistently.
         self.action_masks.append(torch.as_tensor(obs["action_mask"]).detach().clone())
         self.grid_xys.append(torch.as_tensor(obs["grid_xy"]).detach().clone())
+        self.ref_log_probs.append(ref_log_prob.detach().cpu() if ref_log_prob is not None else None)
 
     def clear(self) -> None:
         self.obs_list.clear()
@@ -238,6 +245,7 @@ class RolloutBuffer:
         self.dones.clear()
         self.action_masks.clear()
         self.grid_xys.clear()
+        self.ref_log_probs.clear()
 
     def __len__(self) -> int:
         return len(self.rewards)
@@ -295,6 +303,12 @@ class PPOEALTrainer:
         self._env_carry: dict[int, dict] = {}
         # Completed-episode returns from the most recent rollout (diagnostics).
         self._episode_returns: list[float] = []
+        # Warmup counter and optional frozen BC reference policy for KL anchor.
+        self.critic_warmup_iters: int = int(getattr(cfg, "critic_warmup_iters", 0))
+        self.kl_coef: float = float(getattr(cfg, "kl_coef", 0.0))
+        self._update_count: int = 0
+        self._ref_policy: nn.Module | None = None
+        self._ref_encoder: nn.Module | None = None
 
         # Lazy import to avoid circular deps.
         from scpt.agent.lagrangian import MomentumDualUpdater
@@ -304,16 +318,15 @@ class PPOEALTrainer:
             ema_decay=cfg.dual_ema_decay,
         )
 
-        # Split optimizer into two param groups so the constraint critics can
-        # use a lower LR than the policy / encoder without any code change at
-        # call sites.  constraint_critic_lr defaults to lr/5 if not set.
+        # Split optimizer into three param groups so policy/encoder, reward
+        # critic, and constraint critics can each run at an appropriate LR
+        # (e.g. conservative policy LR after BC warm-start, faster reward
+        # critic LR to track returns, slower constraint critic LR).
+        critic_lr = getattr(cfg, "critic_lr", cfg.lr)
         constraint_critic_lr = getattr(cfg, "constraint_critic_lr", cfg.lr / 5.0)
         policy_params = list(policy.parameters())
         if self.encoder is not None:
             policy_params += list(self.encoder.parameters())
-        # Separate out only the constraint critic heads.
-        # ValueHeads stores them at self.constraint_critics.<cname>.*,
-        # so named_parameters() yields 'constraint_critics.c_clearance.weight' etc.
         constraint_critic_params = []
         reward_and_shared_params = []
         for name, p in value_heads.named_parameters():
@@ -322,10 +335,25 @@ class PPOEALTrainer:
             else:
                 reward_and_shared_params.append(p)
         self.optimizer = optim.Adam([
-            {"params": policy_params + reward_and_shared_params, "lr": cfg.lr},
+            {"params": policy_params, "lr": cfg.lr, "name": "policy"},
+            {"params": reward_and_shared_params, "lr": critic_lr, "name": "reward_critic"},
             {"params": constraint_critic_params, "lr": constraint_critic_lr,
              "name": "constraint_critics"},
         ])
+
+    def set_bc_reference(self) -> None:
+        """Snapshot current policy (and encoder) as a frozen KL-anchor reference."""
+        self._ref_policy = copy.deepcopy(self.policy).to(self.device)
+        self._ref_policy.eval()
+        for p in self._ref_policy.parameters():
+            p.requires_grad_(False)
+        if self.encoder is not None:
+            self._ref_encoder = copy.deepcopy(self.encoder).to(self.device)
+            self._ref_encoder.eval()
+            for p in self._ref_encoder.parameters():
+                p.requires_grad_(False)
+        else:
+            self._ref_encoder = None
 
     # ------------------------------------------------------------------
     # Public API
@@ -360,6 +388,15 @@ class PPOEALTrainer:
 
             action, log_prob = self._sample_action(obs)
             value = self._compute_value(obs)
+            ref_lp = (
+                self._compute_ref_log_probs(obs)
+                if (
+                    self._ref_policy is not None
+                    and self.kl_coef > 0.0
+                    and self._update_count >= self.critic_warmup_iters
+                )
+                else None
+            )
             next_raw_obs, reward, terminated, truncated, info = env.step(action)
             next_obs = self._prepare_obs(env, next_raw_obs)
             done = terminated or truncated
@@ -374,6 +411,7 @@ class PPOEALTrainer:
                 value=value,
                 costs=costs,
                 done=done,
+                ref_log_prob=ref_lp,
             )
             if done:
                 self._episode_returns.append(ep_return)
@@ -409,6 +447,48 @@ class PPOEALTrainer:
         return int(action.item()), dist.log_prob(action)
 
     @torch.no_grad()
+    def _compute_ref_log_probs(self, obs: dict) -> torch.Tensor | None:
+        """Compute frozen BC reference log-probabilities over all cells (shape (L,))."""
+        if self._ref_policy is None:
+            return None
+        node_features = obs.get("node_features")
+        active_idx = obs.get("active_idx")
+        placed_indices = obs.get("placed_indices")
+        if (
+            self._ref_encoder is not None
+            and node_features is not None
+            and active_idx is not None
+            and placed_indices is not None
+        ):
+            _, z_star, Z_placed = encode_node_features(
+                node_features, self._ref_encoder, active_idx, placed_indices
+            )
+            F_pair = obs.get("F_pair")
+            if F_pair is not None:
+                F_pair = F_pair.to(device=self.device)
+            else:
+                F_pair = torch.zeros(0, self.cfg.pair_dim, dtype=torch.float32, device=self.device)
+            grid_xy = obs["grid_xy"].to(device=self.device) if torch.is_tensor(obs["grid_xy"]) else torch.as_tensor(obs["grid_xy"], dtype=torch.float32, device=self.device)
+            action_mask = obs["action_mask"].to(device=self.device) if torch.is_tensor(obs["action_mask"]) else torch.as_tensor(obs["action_mask"], dtype=torch.float32, device=self.device)
+        else:
+            z_star, Z_placed, F_pair, grid_xy, action_mask = self._get_policy_inputs(obs)
+        placed_xy = self._get_placed_xy(obs, Z_placed.shape[0])
+        logits = self._ref_policy(z_star, Z_placed, F_pair, grid_xy, action_mask, placed_xy=placed_xy)
+        if torch.isneginf(logits).all():
+            logits = torch.zeros_like(logits)
+        return F.log_softmax(logits, dim=-1).cpu()
+
+    def _call_value_heads(
+        self,
+        z_in: torch.Tensor,
+        pre_pooled: bool = False,
+        context: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        if context is not None and getattr(self.value_heads, "ctx_dim", 0) > 0:
+            return self.value_heads(z_in, pre_pooled=pre_pooled, context=context)
+        return self.value_heads(z_in, pre_pooled=pre_pooled)
+
+    @torch.no_grad()
     def _compute_value(
         self, obs: dict
     ) -> dict[str, torch.Tensor]:
@@ -421,13 +501,16 @@ class PPOEALTrainer:
         observations.  An empty ``z_comp_all`` produces a zero readout via
         ``ValueHeads.forward``’s explicit fallback path rather than a NaN.
         """
+        ctx = obs.get("critic_ctx")
+        if ctx is not None:
+            ctx = torch.as_tensor(ctx, dtype=torch.float32, device=self.device)
         z_comp_all = obs.get("z_comp_all")
         if z_comp_all is not None:
             z_comp_all = z_comp_all.to(device=self.device)
-            return self.value_heads(z_comp_all)
+            return self._call_value_heads(z_comp_all, context=ctx)
         # Legacy / no-encoder path: fall back to placed-component embeddings.
         _, Z_placed, _, _, _ = self._get_policy_inputs(obs)
-        return self.value_heads(Z_placed)
+        return self._call_value_heads(Z_placed, context=ctx)
 
     def _prepare_obs(self, env, obs: dict) -> dict:
         """Convert env observations to tensors and attach encoder outputs when available."""
@@ -457,9 +540,11 @@ class PPOEALTrainer:
             elif getattr(env, "state", None) is not None:
                 placed_indices = list(env.state.placement_order[: env.state.step_idx])
 
-            # If we couldn't get active_idx, fall back to storing tensors on CPU
+            # If we couldn't get active_idx (e.g. terminal state), attach critic_ctx and return
             if active_idx is None:
-                return {k: v.cpu() if torch.is_tensor(v) else v for k, v in prepared.items()}
+                out_term = {k: v.cpu() if torch.is_tensor(v) else v for k, v in prepared.items()}
+                out_term["critic_ctx"] = build_critic_context(len(design.get("components", [])), len(placed_indices))
+                return out_term
 
             node_features = build_node_features(design)
             with torch.no_grad():
@@ -492,6 +577,7 @@ class PPOEALTrainer:
                 "z_star": z_star.cpu(),
                 "Z_placed": Z_placed.cpu(),
                 "z_comp_all": z_comp_all.cpu(),
+                "critic_ctx": build_critic_context(len(design.get("components", [])), len(placed_indices)),
                 "action_mask": prepared["action_mask"].cpu(),
                 "grid_xy": prepared["grid_xy"].cpu(),
                 "F_pair": F_pair.cpu(),
@@ -767,15 +853,20 @@ class PPOEALTrainer:
 
         old_log_probs = torch.stack(self.buffer.log_probs).detach()
 
+        is_warmup = self._update_count < self.critic_warmup_iters
         total_policy_loss = 0.0
         total_value_loss = 0.0
+        total_entropy = 0.0
+        total_kl_to_bc = 0.0
+        total_approx_kl = 0.0
+        total_clip_frac = 0.0
         n_minibatches = 0
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
         # ------------------------------------------------------------------
-        # PPO epochs
+        # PPO epochs (or critic-only warmup epochs)
         # ------------------------------------------------------------------
         for _ in range(self.cfg.epochs):
             indices = torch.randperm(T)
@@ -784,7 +875,42 @@ class PPOEALTrainer:
                 idx = indices[start:start + mb]
                 self.optimizer.zero_grad()
                 batch_size = idx.numel()
-                
+
+                if is_warmup:
+                    # Critic-only warmup: fit ValueHeads to real returns before
+                    # unfreezing policy/encoder so early advantages aren't noise.
+                    batch_graph_readouts = []
+                    batch_critic_ctx = []
+                    for i_tensor in idx:
+                        i = i_tensor.item()
+                        obs_i = self.buffer.obs_list[i]
+                        z_comp_all = obs_i.get("z_comp_all")
+                        if z_comp_all is not None:
+                            Z_v = z_comp_all.to(device=self.device)
+                        else:
+                            _, Z_placed, _, _, _ = self._get_policy_inputs(obs_i)
+                            Z_v = Z_placed
+                        g = Z_v.mean(dim=0) if Z_v.shape[0] > 0 else torch.zeros(self.cfg.d, device=self.device)
+                        batch_graph_readouts.append(g)
+                        ctx_i = obs_i.get("critic_ctx")
+                        batch_critic_ctx.append(
+                            torch.as_tensor(ctx_i, dtype=torch.float32, device=self.device)
+                            if ctx_i is not None
+                            else torch.zeros(CRITIC_CONTEXT_DIM, dtype=torch.float32, device=self.device)
+                        )
+                    g_batch = torch.stack(batch_graph_readouts).detach()
+                    ctx_batch = torch.stack(batch_critic_ctx)
+                    v_preds = self._call_value_heads(g_batch, pre_pooled=True, context=ctx_batch)
+                    total_v_loss = 0.5 * (v_preds["reward"] - reward_returns[idx]).pow(2).mean()
+                    for cname in self.cfg.constraint_names:
+                        total_v_loss = total_v_loss + 0.5 * (v_preds[cname] - constraint_returns[cname][idx]).pow(2).mean()
+                    total_v_loss.backward()
+                    torch.nn.utils.clip_grad_norm_(self.value_heads.parameters(), max_norm=0.5)
+                    self.optimizer.step()
+                    n_minibatches += 1
+                    total_value_loss += float(total_v_loss.item())
+                    continue
+
                 # ---- Collect and pad batch inputs ----
                 batch_z_stars = []
                 batch_Z_placed = []
@@ -793,7 +919,10 @@ class PPOEALTrainer:
                 batch_masks = []
                 batch_actions_list = []
                 batch_graph_readouts = []
+                batch_critic_ctx = []
                 batch_placed_xy = []
+                batch_ref_lps = []
+                have_ref_lp = self.kl_coef > 0.0 and len(self.buffer.ref_log_probs) == T
                 max_P = 0
                 
                 for i_tensor in idx:
@@ -843,6 +972,18 @@ class PPOEALTrainer:
 
                     g = Z_v.mean(dim=0) if Z_v.shape[0] > 0 else torch.zeros(self.cfg.d, device=self.device)
                     batch_graph_readouts.append(g)
+                    ctx_i = obs_i.get("critic_ctx")
+                    batch_critic_ctx.append(
+                        torch.as_tensor(ctx_i, dtype=torch.float32, device=self.device)
+                        if ctx_i is not None
+                        else torch.zeros(CRITIC_CONTEXT_DIM, dtype=torch.float32, device=self.device)
+                    )
+                    if have_ref_lp:
+                        rlp = self.buffer.ref_log_probs[i]
+                        if rlp is None:
+                            have_ref_lp = False
+                        else:
+                            batch_ref_lps.append(rlp.to(device=self.device, dtype=torch.float32))
                 
                 # Stack fixed-size tensors
                 z_star_batch = torch.stack(batch_z_stars)
@@ -850,6 +991,7 @@ class PPOEALTrainer:
                 mask_batch = torch.stack(batch_masks)
                 actions_batch = torch.tensor(batch_actions_list, device=self.device)
                 g_batch = torch.stack(batch_graph_readouts)
+                ctx_batch = torch.stack(batch_critic_ctx)
                 
                 # Pad variable-size Z_placed and F_pair
                 kv_mask_batch = None
@@ -897,7 +1039,8 @@ class PPOEALTrainer:
                 dist = torch.distributions.Categorical(logits=logits)
                 lps = dist.log_prob(actions_batch)
                 
-                ratios = (lps - old_log_probs[idx]).exp()
+                old_lps = old_log_probs[idx]
+                ratios = (lps - old_lps).exp()
                 advs = reward_advs[idx]
                 surr = torch.minimum(
                     ratios * advs,
@@ -918,27 +1061,45 @@ class PPOEALTrainer:
 
                 # Normalise by (1 + mean λ) so the policy objective stays O(1)
                 # however large λ gets (standard PPO-Lagrangian scaling).
-                # Without this, λ ≈ 48 made the cost term ~48x the reward term
-                # and — after grad-norm clipping — starved the reward signal.
                 lam_scale = 1.0 + sum(float(v) for v in lambdas_float.values()) / num_constraints
                 policy_loss = ((-surr + constraint_pen) / lam_scale).mean()
+
+                # Optional KL-to-BC anchor: keeps PPO tethered to the BC prior
+                # while still allowing genuine reward/constraint improvements.
+                kl_val = 0.0
+                if have_ref_lp and len(batch_ref_lps) == batch_size:
+                    ref_lp_batch = torch.stack(batch_ref_lps)
+                    log_p = F.log_softmax(logits, dim=-1)
+                    p = log_p.exp()
+                    legal_kl = (mask_batch > 0.5) & torch.isfinite(log_p) & torch.isfinite(ref_lp_batch)
+                    # Replace -inf with 0 BEFORE subtracting so autograd never
+                    # differentiates (-inf) - (-inf) = NaN inside torch.where.
+                    safe_log_p = torch.where(legal_kl, log_p, torch.zeros_like(log_p))
+                    safe_ref_lp = torch.where(legal_kl, ref_lp_batch, torch.zeros_like(ref_lp_batch))
+                    safe_p = torch.where(legal_kl, p, torch.zeros_like(p))
+                    kl_per_step = (safe_p * (safe_log_p - safe_ref_lp)).sum(dim=-1)
+                    kl_to_bc = kl_per_step.clamp(min=0.0).mean()
+                    policy_loss = policy_loss + self.kl_coef * kl_to_bc
+                    kl_val = float(kl_to_bc.item())
 
                 n_minibatches += 1
 
                 # ---- Batched value forward ----
-                # g_batch is (B, d) pre-pooled graph readouts
-                v_preds = self.value_heads(g_batch, pre_pooled=True)
+                # Detach g_batch so large critic MSE spikes (e.g. O(100) on
+                # large boards) CANNOT backpropagate into the shared encoder
+                # and inflate ||z_star|| (which otherwise swamps Fourier cell
+                # features through post-LN and collapses the policy to uniform).
+                v_preds = self._call_value_heads(g_batch.detach(), pre_pooled=True, context=ctx_batch)
                 v_preds_reward = v_preds["reward"]
                 total_v_loss = 0.5 * (v_preds_reward - reward_returns[idx]).pow(2).mean()
                 for cname in self.cfg.constraint_names:
                     v_pred_c = v_preds[cname]
                     total_v_loss = total_v_loss + 0.5 * (v_pred_c - constraint_returns[cname][idx]).pow(2).mean()
 
-                # Single backward pass so shared encoder activations are traversed once
+                # Single backward pass; encoder receives only policy gradients.
                 (policy_loss + total_v_loss).backward()
 
-                # Clip policy, critics, and encoder separately so large critic
-                # MSE spikes cannot scale down policy gradients.
+                # Clip policy, critics, and encoder separately.
                 torch.nn.utils.clip_grad_norm_(self.policy.parameters(), max_norm=0.5)
                 torch.nn.utils.clip_grad_norm_(self.value_heads.parameters(), max_norm=0.5)
                 if self.encoder is not None:
@@ -948,17 +1109,25 @@ class PPOEALTrainer:
 
                 total_policy_loss += float(policy_loss.item())
                 total_value_loss += float(total_v_loss.item())
+                total_entropy += float(dist.entropy().mean().item())
+                total_kl_to_bc += kl_val
+                total_approx_kl += float((old_lps - lps).mean().item())
+                total_clip_frac += float(((ratios - 1.0).abs() > self.cfg.clip_eps).float().mean().item())
+
+        self._update_count += 1
 
         # ------------------------------------------------------------------
-        # Dual update (once per outer iteration)
+        # Dual update (once per outer iteration; skipped during critic warmup)
         # ------------------------------------------------------------------
-        self.dual_updater.update(phi_c_estimates)
+        if not is_warmup:
+            self.dual_updater.update(phi_c_estimates)
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
         rewards_arr = np.asarray(self.buffer.rewards, dtype=np.float32)
         reward_mean = float(rewards_arr.mean()) if rewards_arr.size > 0 else 0.0
+        denom = max(n_minibatches, 1)
 
         return {
             "reward_mean": reward_mean,
@@ -970,8 +1139,13 @@ class PPOEALTrainer:
             },
             # Means over all PPO minibatches (previously these were sums over
             # epochs * minibatches, inflating the plotted scale ~32x).
-            "policy_loss": float(total_policy_loss / max(n_minibatches, 1)),
-            "value_loss": float(total_value_loss / max(n_minibatches, 1)),
+            "policy_loss": float(total_policy_loss / denom),
+            "value_loss": float(total_value_loss / denom),
+            "entropy": float(total_entropy / denom),
+            "kl_to_bc": float(total_kl_to_bc / denom),
+            "approx_kl": float(total_approx_kl / denom),
+            "clip_frac": float(total_clip_frac / denom),
+            "critic_warmup": is_warmup,
             "lambdas": self.dual_updater.lambdas,
             "episode_returns": list(self._episode_returns),
         }

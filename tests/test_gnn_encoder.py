@@ -168,3 +168,20 @@ def test_hash_float_is_deterministic():
     values = [_hash_float(n) for n in net_names if n]
     # Allow at most 1 collision in this small set.
     assert len(set(values)) >= len(values) - 1, "Too many hash collisions in test set"
+
+
+def test_encoder_output_norm_is_bounded_and_legacy_loads():
+    """Output LayerNorm keeps ||z|| bounded O(sqrt(d)) and loads legacy checkpoints."""
+    torch.manual_seed(0)
+    enc = HeteroPCBEncoder(node_dims={"component": 6, "pad": 4, "net": 6}, hidden=32)
+    # Artificially scale linear weights by 100x — LayerNorm must still keep RMS ~1.
+    with torch.no_grad():
+        enc.projections["component"][2].weight.mul_(100.0)
+    out = enc(build_node_features(_make_design()))["component"]
+    rms = out.pow(2).mean(dim=-1).sqrt()
+    assert torch.allclose(rms, torch.ones_like(rms), atol=1e-2)
+
+    # Simulate legacy checkpoint without `.3.weight` / `.3.bias` LayerNorm keys.
+    legacy_sd = {k: v for k, v in enc.state_dict().items() if ".3." not in k}
+    enc2 = HeteroPCBEncoder(node_dims={"component": 6, "pad": 4, "net": 6}, hidden=32)
+    enc2.load_state_dict(legacy_sd, strict=True)

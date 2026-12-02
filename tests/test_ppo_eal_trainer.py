@@ -484,3 +484,67 @@ def test_long_episode_continues_across_rollouts():
     assert len(d1["episode_returns"]) == 0
     assert len(d2["episode_returns"]) == 0
     assert len(d3["episode_returns"]) == 1
+
+
+def test_critic_warmup_freezes_policy_encoder_and_dual():
+    """During critic_warmup_iters, only ValueHeads updates; policy, encoder, and lambdas stay frozen."""
+    from scpt.model.gnn_encoder import HeteroPCBEncoder
+
+    torch.manual_seed(0)
+    encoder = HeteroPCBEncoder({"component": 6, "pad": 4, "net": 6}, hidden=32)
+    policy = _make_policy()
+    vh = _make_value_heads(constraint_names=["c_clearance"])
+    cfg = _default_cfg(
+        constraint_names=["c_clearance"],
+        constraint_budgets={"c_clearance": 0.0},
+        lr=1e-3,
+        critic_lr=1e-2,
+        critic_warmup_iters=2,
+        epochs=2,
+        minibatch_size=4,
+    )
+    trainer = PPOEALTrainer(policy, vh, cfg, encoder=encoder)
+    env = FakeEnv(n_comps=4, grid_cells=16)
+
+    pol_before = [p.detach().clone() for p in policy.parameters()]
+    enc_before = [p.detach().clone() for p in encoder.parameters()]
+    vh_before = [p.detach().clone() for p in vh.parameters()]
+
+    d1 = trainer.update(env, n_steps=8)
+    assert d1["critic_warmup"] is True
+    assert d1["policy_loss"] == 0.0
+    assert d1["lambdas"]["c_clearance"] == 0.0
+    assert all(torch.equal(a, b) for a, b in zip(pol_before, policy.parameters()))
+    assert all(torch.equal(a, b) for a, b in zip(enc_before, encoder.parameters()))
+    assert any(not torch.equal(a, b) for a, b in zip(vh_before, vh.parameters()))
+
+    # 2nd iter still warmup, 3rd iter unfreezes policy & dual.
+    d2 = trainer.update(env, n_steps=8)
+    assert d2["critic_warmup"] is True
+    d3 = trainer.update(env, n_steps=8)
+    assert d3["critic_warmup"] is False
+    assert any(not torch.equal(a, b) for a, b in zip(pol_before, policy.parameters()))
+
+
+def test_kl_to_bc_anchor_tracks_divergence_and_is_finite():
+    """set_bc_reference + kl_coef > 0 logs finite non-negative KL and regularizes drift."""
+    torch.manual_seed(0)
+    policy = _make_policy()
+    vh = _make_value_heads(constraint_names=["c_clearance"])
+    cfg = _default_cfg(
+        constraint_names=["c_clearance"],
+        constraint_budgets={"c_clearance": 0.5},
+        lr=1e-3,
+        kl_coef=0.1,
+        epochs=2,
+        minibatch_size=4,
+    )
+    trainer = PPOEALTrainer(policy, vh, cfg)
+    trainer.set_bc_reference()
+    env = FakeEnv(n_comps=4, grid_cells=16)
+
+    diag = trainer.update(env, n_steps=8)
+    assert math.isfinite(diag["kl_to_bc"])
+    assert diag["kl_to_bc"] >= 0.0
+    assert math.isfinite(diag["entropy"])
+    assert diag["entropy"] > 0.0

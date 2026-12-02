@@ -45,9 +45,30 @@ class HeteroPCBEncoder(nn.Module):
                 nn.Linear(in_dim, hidden),
                 nn.ReLU(),
                 nn.Linear(hidden, hidden),
+                # Bound component embedding norms to O(sqrt(d)) so z_star can
+                # never grow unboundedly and swamp bounded Fourier spatial
+                # features inside SCPTPolicy's post-LN cross-attention layers.
+                nn.LayerNorm(hidden),
             )
             for name, in_dim in node_dims.items()
         })
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        # Backward compatibility: legacy checkpoints saved before LayerNorm was
+        # appended to each projection Sequential lack `projections.<name>.3.*`.
+        for name in self.projections:
+            w_key = f"{prefix}projections.{name}.3.weight"
+            b_key = f"{prefix}projections.{name}.3.bias"
+            if f"{prefix}projections.{name}.2.weight" in state_dict:
+                if w_key not in state_dict:
+                    state_dict[w_key] = torch.ones(self.hidden)
+                if b_key not in state_dict:
+                    state_dict[b_key] = torch.zeros(self.hidden)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     def forward(self, node_features: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Encode each node type independently.

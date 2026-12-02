@@ -246,8 +246,11 @@ def run_ppo_phase(
         constraint_names=list(cfg.ppo.constraint_names),
         constraint_budgets=_ns_to_dict(cfg.ppo.constraint_budgets),
         lr=cfg.ppo.lr,
+        critic_lr=getattr(cfg.ppo, "critic_lr", cfg.ppo.lr),
         # Separate LR for constraint critics (default: lr/5 if not in config).
         constraint_critic_lr=getattr(cfg.ppo, "constraint_critic_lr", cfg.ppo.lr / 5.0),
+        critic_warmup_iters=getattr(cfg.ppo, "critic_warmup_iters", 0),
+        kl_coef=getattr(cfg.ppo, "kl_coef", 0.0),
         epochs=cfg.ppo.epochs,
         minibatch_size=cfg.ppo.minibatch_size,
         dual_alpha=cfg.ppo.dual_alpha,
@@ -260,6 +263,16 @@ def run_ppo_phase(
 
     if resume_from:
         start_iter = load_checkpoint(resume_from, encoder, policy, value_heads, trainer.dual_updater)
+        trainer._update_count = start_iter
+
+    if ppo_cfg.kl_coef > 0.0:
+        trainer.set_bc_reference()
+        logger.info("Anchored KL-to-BC reference policy (kl_coef=%.4f)", ppo_cfg.kl_coef)
+    if ppo_cfg.critic_warmup_iters > start_iter:
+        logger.info(
+            "Critic warmup enabled for first %d outer iters (policy/encoder/dual frozen)",
+            ppo_cfg.critic_warmup_iters,
+        )
 
     # Build envs (one per board for now; multi-env can be added later).
     envs = _build_envs(board_paths, cfg)
@@ -318,9 +331,14 @@ def run_ppo_phase(
         if (outer_iter + 1) % log_interval == 0 or outer_iter == 0:
             phi_str = "  ".join(f"{k}={v:.3f}" for k, v in phi_c.items())
             lam_str = "  ".join(f"λ_{k}={v:.4f}" for k, v in lambdas.items())
+            warmup_tag = " [WARMUP]" if diag.get("critic_warmup") else ""
             logger.info(
-                "[%05d/%d] reward=%.4f  %s  %s  (%.2fs)",
-                outer_iter + 1, n_iters, reward_mean, phi_str, lam_str, elapsed,
+                "[%05d/%d]%s reward=%.4f  vL=%.2f  ent=%.2f  kl=%.3f  %s  %s  (%.2fs)",
+                outer_iter + 1, n_iters, warmup_tag, reward_mean,
+                diag.get("value_loss", float("nan")),
+                diag.get("entropy", float("nan")),
+                diag.get("kl_to_bc", 0.0),
+                phi_str, lam_str, elapsed,
             )
 
         if log_path is not None:
@@ -333,6 +351,11 @@ def run_ppo_phase(
                 "ppo/reward_mean": reward_mean,
                 "ppo/policy_loss": diag.get("policy_loss", float("nan")),
                 "ppo/value_loss": diag.get("value_loss", float("nan")),
+                "ppo/entropy": diag.get("entropy", float("nan")),
+                "ppo/kl_to_bc": diag.get("kl_to_bc", 0.0),
+                "ppo/approx_kl": diag.get("approx_kl", 0.0),
+                "ppo/clip_frac": diag.get("clip_frac", 0.0),
+                "ppo/critic_warmup": bool(diag.get("critic_warmup", False)),
                 "ppo/episode_return_mean": (sum(ep_returns) / len(ep_returns)) if ep_returns else None,
                 "ppo/episodes_completed": len(ep_returns),
             }
@@ -401,7 +424,7 @@ def _build_envs(board_paths: list[str], cfg: SimpleNamespace):
             grid_resolution_mm=cfg.env.grid_resolution_mm,
             min_spacing_mm=cfg.env.min_spacing_mm,
             expert_cut_cost=getattr(cfg.env, "expert_cut_cost", 1.0),
-            infeasible_penalty=getattr(cfg.env, "infeasible_penalty", 100.0),
+            infeasible_penalty=getattr(cfg.env, "infeasible_penalty", 15.0),
             spread_shaping_weight=getattr(cfg.env, "spread_shaping_weight", 0.1),
         )
         envs = []
@@ -424,6 +447,10 @@ def _wandb_log_iter(outer_iter: int, diag: dict) -> None:
             "ppo/reward_mean": diag.get("reward_mean", float("nan")),
             "ppo/policy_loss": diag.get("policy_loss", float("nan")),
             "ppo/value_loss": diag.get("value_loss", float("nan")),
+            "ppo/entropy": diag.get("entropy", float("nan")),
+            "ppo/kl_to_bc": diag.get("kl_to_bc", 0.0),
+            "ppo/approx_kl": diag.get("approx_kl", 0.0),
+            "ppo/clip_frac": diag.get("clip_frac", 0.0),
             "iter": outer_iter + 1,
         }
         for k, v in diag.get("phi_c", {}).items():

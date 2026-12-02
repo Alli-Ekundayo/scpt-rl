@@ -298,6 +298,7 @@ def main(argv: list[str] | None = None) -> dict:
             env_cfg = EnvConfig(
                 grid_resolution_mm=cfg.env.grid_resolution_mm,
                 min_spacing_mm=cfg.env.min_spacing_mm,
+                infeasible_penalty=getattr(cfg.env, "infeasible_penalty", 15.0),
                 spread_shaping_weight=getattr(cfg.env, "spread_shaping_weight", 0.1),
             )
             for board_path in board_paths:

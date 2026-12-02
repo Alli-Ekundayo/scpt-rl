@@ -356,6 +356,63 @@ def plot_policy_loss(records: list[dict], out_dir: Path) -> Path | None:
     return out
 
 
+def plot_critic_and_policy_health(records: list[dict], out_dir: Path) -> Path | None:
+    """Plot critic MSE loss, policy entropy, and KL-to-BC anchor over training."""
+    _apply_style()
+    v_iters, v_vals = _extract_series(records, "ppo/value_loss")
+    e_iters, e_vals = _extract_series(records, "ppo/entropy")
+    k_iters, k_vals = _extract_series(records, "ppo/kl_to_bc")
+    # Filter out warmup zeros from entropy/KL panels so active-PPO scale is legible.
+    e_pairs = [(rec["iter"], float(rec["ppo/entropy"])) for rec in records
+               if "ppo/entropy" in rec and "iter" in rec and not rec.get("ppo/critic_warmup")
+               and np.isfinite(float(rec["ppo/entropy"]))]
+    k_pairs = [(rec["iter"], float(rec["ppo/kl_to_bc"])) for rec in records
+               if "ppo/kl_to_bc" in rec and "iter" in rec and not rec.get("ppo/critic_warmup")
+               and np.isfinite(float(rec["ppo/kl_to_bc"]))]
+
+    panels = []
+    if v_iters:
+        panels.append(("value_loss", v_iters, v_vals))
+    if e_pairs:
+        panels.append(("entropy", [p[0] for p in e_pairs], [p[1] for p in e_pairs]))
+    if k_pairs and any(v > 0.0 for _, v in k_pairs):
+        panels.append(("kl_to_bc", [p[0] for p in k_pairs], [p[1] for p in k_pairs]))
+    if not panels:
+        return None
+
+    fig, axes = plt.subplots(1, len(panels), figsize=(6.0 * len(panels), 4.0), squeeze=False)
+    for col, (kind, xs, ys) in enumerate(panels):
+        ax = axes[0][col]
+        if kind == "value_loss":
+            ax.plot(xs, ys, color=_PALETTE[2], alpha=0.5, linewidth=1.0, label="Value MSE (raw)")
+            _add_ema_line(ax, xs, ys, color=_PALETTE[4], alpha_ema=0.1, label="EMA (α=0.1)")
+            if max(ys) > 20 * max(min(ys), 1e-3):
+                ax.set_yscale("symlog", linthresh=1.0)
+            ax.set_ylabel("Critic MSE Loss")
+            ax.set_title("Critic Value Loss")
+        elif kind == "entropy":
+            ax.plot(xs, ys, color=_PALETTE[0], alpha=0.6, linewidth=1.2, label="Policy entropy (nats)")
+            _add_ema_line(ax, xs, ys, color=_PALETTE[1], alpha_ema=0.1, label="EMA (α=0.1)")
+            ax.set_ylabel("Entropy (nats)")
+            ax.set_title("Policy Entropy (stays well below ln(L))")
+        else:
+            ax.plot(xs, ys, color=_PALETTE[3], alpha=0.7, linewidth=1.2, label="KL(π || π_BC)")
+            _add_ema_line(ax, xs, ys, color=_PALETTE[0], alpha_ema=0.1, label="EMA (α=0.1)")
+            ax.set_ylabel("KL Divergence (nats)")
+            ax.set_title("KL Divergence to BC Reference")
+        ax.set_xlabel("Outer Iteration")
+        ax.legend(fontsize=8)
+        ax.grid(True, alpha=0.4)
+
+    fig.suptitle("SCPT-RL — Critic & Policy Health Diagnostics", y=1.02)
+    fig.tight_layout()
+    out = out_dir / "critic_and_policy_health.png"
+    fig.savefig(out, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    logger.info("Saved %s", out)
+    return out
+
+
 def plot_bc_loss_curve(records: list[dict], out_dir: Path) -> Path | None:
     """Plot BC pretraining loss per epoch (when logged) and PPO-phase BC drift.
 
@@ -671,6 +728,7 @@ def main(argv: list[str] | None = None) -> None:
         plot_phi_c_curve(records, out_dir)
         plot_j_c_breakdown(records, out_dir)
         plot_policy_loss(records, out_dir)
+        plot_critic_and_policy_health(records, out_dir)
         plot_bc_loss_curve(records, out_dir)
     elif not args.heatmap:
         parser.print_help()

@@ -61,3 +61,25 @@ def test_value_heads_preserves_constraint_order():
     names = ["c_hpwl", "c_clearance", "c_partition"]
     vh = ValueHeads(d=32, constraint_names=names)
     assert vh.constraint_names == names
+
+
+def test_value_heads_uses_progress_context_and_loads_legacy():
+    from scpt.model.value_heads import build_critic_context
+
+    torch.manual_seed(0)
+    vh = ValueHeads(d=32, constraint_names=["c_clearance"])
+    z = torch.randn(5, 32)
+    ctx_small = build_critic_context(total_comps=4, placed_count=0)
+    ctx_large = build_critic_context(total_comps=259, placed_count=0)
+    v_small = vh(z, context=ctx_small)["reward"]
+    v_large = vh(z, context=ctx_large)["reward"]
+    assert not torch.allclose(v_small, v_large), "ValueHeads should distinguish board scales via context"
+
+    # Legacy checkpoint with first-layer input dim == d (no ctx_dim columns).
+    legacy_sd = dict(vh.state_dict())
+    legacy_sd["reward_critic.0.weight"] = legacy_sd["reward_critic.0.weight"][:, :32].clone()
+    legacy_sd["constraint_critics.c_clearance.0.weight"] = (
+        legacy_sd["constraint_critics.c_clearance.0.weight"][:, :32].clone()
+    )
+    vh2 = ValueHeads(d=32, constraint_names=["c_clearance"])
+    vh2.load_state_dict(legacy_sd, strict=True)

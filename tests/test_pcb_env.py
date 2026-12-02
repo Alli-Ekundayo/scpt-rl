@@ -129,11 +129,10 @@ def test_mask_forbids_board_edge_placements():
     active_order_idx = st.step_idx if st.step_idx < len(st.placement_order) else 0
     active_comp_idx = st.placement_order[active_order_idx]
     active_comp = st.design["components"][active_comp_idx]
+    from scpt.env.pcb_env import _get_component_half_extents, _mask_margin_cells
+
     res = env.cfg.grid_resolution_mm
-    margin = max(1, int(math.ceil(env.cfg.min_spacing_mm / res)))
-
-    from scpt.env.pcb_env import _get_component_half_extents
-
+    margin = _mask_margin_cells(env.cfg.min_spacing_mm, res)
     a_half_w, a_half_h = _get_component_half_extents(active_comp, res, margin)
     a_half_h = min(a_half_h, max(0, (env.H - 1) // 2))
     a_half_w = min(a_half_w, max(0, (env.W - 1) // 2))

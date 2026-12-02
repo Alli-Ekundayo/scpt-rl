@@ -37,7 +37,7 @@ env:
   grid_resolution_mm: 0.5
   min_spacing_mm: 0.2
   expert_cut_cost: 1.0
-  infeasible_penalty: 100.0
+  infeasible_penalty: 15.0
 
 model:
   d: 256
@@ -68,11 +68,15 @@ ppo:
   clip_eps: 0.2
   gamma: 0.99
   gae_lambda: 0.95
-  lr: 3.0e-4
-  # Constraint critics see a higher-variance, non-stationary target.
-  # Use a separate, lower LR so they converge without oscillating.
-  # Default in code is lr/5; override here for explicit control.
-  constraint_critic_lr: 6.0e-5
+  # Conservative policy/encoder LR after BC warm-start; faster reward critic LR
+  # so ValueHeads converges without disrupting the pretrained policy.
+  lr: 5.0e-5
+  critic_lr: 3.0e-4
+  constraint_critic_lr: 1.0e-4
+  # Fit ValueHeads for 2 passes over the 6 boards before unfreezing policy/dual.
+  critic_warmup_iters: 12
+  # KL(pi || pi_BC) anchor keeps PPO tethered to the BC prior while refining.
+  kl_coef: 0.05
   epochs: 4
   minibatch_size: 16  # Reduced to 16 for low memory footprint
 
