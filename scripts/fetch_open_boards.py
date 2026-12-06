@@ -25,6 +25,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import numpy as np
 import pcb_parser
@@ -111,6 +112,64 @@ CURATED_REPOS: list[tuple[str, str, str | None, int]] = [
     ("https://github.com/stack-chan/stack-chan.git", "Apache-2.0", None, 2),
     ("https://github.com/sparkfun/OpenScale.git", "CC-BY-SA-4.0", None, 2),
     ("https://github.com/sparkfun/SparkFun_Qwiic_Relay_Line.git", "CC-BY-SA-4.0", None, 3),
+
+    # Additional small & medium open-source KiCad boards (8–120 parts)
+    ("https://github.com/OLIMEX/MOD-RGB.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/OLIMEX/MOD-IO.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/OLIMEX/MOD-TC-MK2-31855.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/OLIMEX/MOD-RS485-ISO.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/OLIMEX/MOD-LTR501ALS.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/OLIMEX/MOD-MAG3110.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/OLIMEX/MOD-EKG.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/OLIMEX/MOD-PULSE.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/OLIMEX/MOD-ENV.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/OLIMEX/MOD-RTC2.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/OLIMEX/MOD-BME280.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/OLIMEX/PWR-SWITCH.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/OLIMEX/BB-CH340T.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/OLIMEX/BB-MAX31855.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/OLIMEX/BB-L298.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/OLIMEX/BB-PWR-3608.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/OLIMEX/BB-PWR-8009.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/OLIMEX/BB-TPS62A01.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/AnaviTechnology/anavi-infrared-phat.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/AnaviTechnology/anavi-gas-detector.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/AnaviTechnology/anavi-play-phat.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/AnaviTechnology/anavi-flex.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/AnaviTechnology/anavi-macro-pad-8.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/AnaviTechnology/anavi-knob-3.git", "CERN-OHL / CC-BY-SA", None, 1),
+    ("https://github.com/1bitsquared/icebreaker.git", "CERN-OHL-S-2.0", None, 2),
+    ("https://github.com/1bitsquared/blackmagic-hardware.git", "CERN-OHL / CC-BY-SA", None, 2),
+    ("https://github.com/foostan/crkbd.git", "MIT", None, 1),
+    ("https://github.com/wntrblm/Big_Honking_Button.git", "CC-BY-SA-4.0", None, 1),
+    ("https://github.com/wntrblm/Castor_and_Pollux.git", "CC-BY-SA-4.0", None, 1),
+    ("https://github.com/wntrblm/Sol.git", "CC-BY-SA-4.0", None, 1),
+    ("https://github.com/wntrblm/Helium.git", "CC-BY-SA-4.0", None, 1),
+    ("https://github.com/antmicro/antmicro-kbd-pcb.git", "Apache-2.0", None, 1),
+    ("https://github.com/antmicro/jetson-nano-baseboard.git", "Apache-2.0", None, 1),
+    ("https://github.com/antmicro/usb-pd-tester.git", "Apache-2.0", None, 1),
+    ("https://github.com/antmicro/ov5640-csi-adapter.git", "Apache-2.0", None, 1),
+    ("https://github.com/antmicro/rp2040-dual-eth-board.git", "Apache-2.0", None, 1),
+]
+
+# Official KiCad demo projects (fetched serially via raw.githubusercontent.com
+# instead of cloning the full kicad-source-mirror C++ tree).
+KICAD_OFFICIAL_DEMOS: list[str] = [
+    "complex_hierarchy/complex_hierarchy.kicad_pcb",
+    "constraints/constraints.kicad_pcb",
+    "ecc83/ecc83-pp_v2.kicad_pcb",
+    "interf_u/interf_u.kicad_pcb",
+    "kit-dev-coldfire-xilinx_5213/kit-dev-coldfire-xilinx_5213.kicad_pcb",
+    "microwave/microwave.kicad_pcb",
+    "multichannel/multichannel_mixer.kicad_pcb",
+    "openair-max/One-Air-Max.kicad_pcb",
+    "pic_programmer/pic_programmer.kicad_pcb",
+    "royalblue54L_feather/RoyalBlue54L-Feather.kicad_pcb",
+    "sonde xilinx/sonde xilinx.kicad_pcb",
+    "stickhub/StickHub.kicad_pcb",
+    "tiny_tapeout/tinytapeout-demo.kicad_pcb",
+    "video/video.kicad_pcb",
+    "vme-wren/vme-wren.kicad_pcb",
 ]
 
 SKIP_PATH_PATTERNS = (
@@ -214,7 +273,7 @@ def _validate_board(
     max_comps: int,
     max_grid_cells: int,
     grid_res: float = 0.5,
-    n_random_trials: int = 2,
+    n_random_trials: int = 3,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Parse and run env feasibility validation on a candidate `.kicad_pcb`."""
     try:
@@ -253,6 +312,11 @@ def _validate_board(
         return False, f"degenerate_hpwl ({expert_hpwl:.2f}mm)", {}
 
     expert_overlap = float(pcb_parser.clearance_cost(raw_json, 0.0))
+    board_area = max(bw * bh, 1.0)
+    expert_overlap_frac = expert_overlap / board_area
+    if expert_overlap_frac > 0.15:
+        return False, f"excessive_expert_overlap ({expert_overlap_frac*100:.1f}%)", {}
+
     n_empty_cyd = sum(
         1 for c in comps if not c.get("footprint", {}).get("courtyard", {}).get("points")
     )
@@ -262,12 +326,29 @@ def _validate_board(
     )
 
     # Run seeded random-legal rollouts in PcbPlacementEnv(n_rotations=4) to verify
-    # the board does not deadlock like Blixten!
-    env_cfg = EnvConfig(grid_resolution_mm=grid_res, min_spacing_mm=0.2, n_rotations=4)
+    # the board does not deadlock and has >= min_comps placeable electrical parts.
+    env_cfg = EnvConfig(
+        grid_resolution_mm=grid_res,
+        max_grid_cells=12000,
+        min_spacing_mm=0.2,
+        n_rotations=4,
+    )
     try:
         env = PcbPlacementEnv(pcb_path, env_cfg)
     except Exception as exc:
         return False, f"env_init_error: {exc}", {}
+
+    n_placeable = len(env._placement_order)
+    if n_placeable < min_comps:
+        return False, f"too_few_placeable ({n_placeable} < {min_comps})", {}
+
+    # Reject via-array / pogo-jig boards dominated by single-pad footprints.
+    n_one_pad = sum(
+        1 for idx in env._placement_order
+        if len(comps[idx].get("footprint", {}).get("pads", [])) <= 1
+    )
+    if n_one_pad / max(n_placeable, 1) > 0.55:
+        return False, f"mostly_single_pad ({n_one_pad}/{n_placeable})", {}
 
     feasible_runs = 0
     rand_ratios: list[float] = []
@@ -301,18 +382,19 @@ def _validate_board(
             {},
         )
 
-    board_area = bw * bh
     stats = {
         "n_components": n_comps,
+        "n_placeable": n_placeable,
         "n_nets": active_nets,
         "width_mm": round(bw, 2),
         "height_mm": round(bh, 2),
         "grid_w": W,
         "grid_h": H,
         "grid_cells_0p5mm": grid_cells,
+        "env_grid_cells": int(env.H * env.W),
         "expert_hpwl_mm": round(expert_hpwl, 2),
         "expert_overlap_mm2": round(expert_overlap, 2),
-        "expert_overlap_frac": round(expert_overlap / max(board_area, 1.0), 4),
+        "expert_overlap_frac": round(expert_overlap_frac, 4),
         "n_empty_courtyard": n_empty_cyd,
         "n_bottom_layer": n_bottom,
         "random_feasible_rate": feasible_rate,
@@ -320,6 +402,95 @@ def _validate_board(
         "random_overlap_mm2_max": round(float(max(rand_overlaps)), 4) if rand_overlaps else None,
     }
     return True, "ok", stats
+
+
+def _board_revision_key(rel_path: str) -> str:
+    """Normalize revision suffixes so multiple revisions of the same PCB dedup."""
+    stem = Path(rel_path).stem.lower()
+    stem = re.sub(r"([._\-\s]+(rev|r|v)\d+[a-z0-9._-]*)$", "", stem)
+    stem = re.sub(r"([._\-\s]+(rev|revision)[._\-\s]*[a-z0-9._-]+)$", "", stem)
+    stem = re.sub(r"([._\-\s]+(old|new|fixed|final|beta|alpha))$", "", stem)
+    stem = re.sub(r"[^a-z0-9]+", "_", stem).strip("_")
+    return stem
+
+
+def _fetch_kicad_demos(
+    tmp_root: Path,
+    seen_hashes: set[str],
+    out_dir: Path,
+    min_comps: int,
+    max_comps: int,
+    max_grid_cells: int,
+    remaining: int,
+) -> list[dict[str, Any]]:
+    """Fetch official KiCad demo `.kicad_pcb` files serially via curl."""
+    accepted: list[dict[str, Any]] = []
+    demo_dir = tmp_root / "kicad_demos"
+    demo_dir.mkdir(parents=True, exist_ok=True)
+    base_url = "https://raw.githubusercontent.com/kicad/kicad-source-mirror/master/demos/"
+
+    print("\n==> Official KiCad demos (kicad/kicad-source-mirror/demos)", flush=True)
+    for rel_path in KICAD_OFFICIAL_DEMOS:
+        if len(accepted) >= remaining:
+            break
+        url = base_url + quote(rel_path, safe="/")
+        dst_tmp = demo_dir / re.sub(r"[^A-Za-z0-9._-]+", "_", Path(rel_path).name)
+        res = _run(
+            ["curl", "-sS", "-f", "-L", "--retry", "3", "--retry-delay", "2", "--max-time", "25", "-o", str(dst_tmp), url],
+            timeout=90,
+        )
+        if res.returncode != 0 or not dst_tmp.is_file():
+            err = res.stderr.strip().splitlines()[-1] if res.stderr.strip() else f"rc={res.returncode}"
+            print(f"  [SKIP-CURL] demos/{rel_path}: {err}", flush=True)
+            continue
+
+        fsize = dst_tmp.stat().st_size
+        if fsize < 1000 or fsize > 4_500_000:
+            print(f"  [REJECT] demos/{rel_path}: file_size ({fsize // 1024} KB)", flush=True)
+            continue
+        digest = _sha256_file(dst_tmp)
+        if digest in seen_hashes:
+            continue
+
+        ok, reason, stats = _validate_board(
+            dst_tmp,
+            min_comps=min_comps,
+            max_comps=max_comps,
+            max_grid_cells=max_grid_cells,
+        )
+        if not ok:
+            print(f"  [REJECT] demos/{rel_path}: {reason}", flush=True)
+            continue
+
+        out_name = _sanitize_name("kicad-demos", rel_path)
+        dst = out_dir / out_name
+        suffix = 2
+        while dst.exists():
+            dst = out_dir / f"{Path(out_name).stem}_{suffix}.kicad_pcb"
+            suffix += 1
+        shutil.copy2(dst_tmp, dst)
+        seen_hashes.add(digest)
+
+        entry = {
+            "filename": dst.name,
+            "path": str(dst),
+            "source_repo": "https://github.com/kicad/kicad-source-mirror",
+            "source_path": f"demos/{rel_path}",
+            "commit": "master",
+            "license": "GPL-3.0 / CC-BY-SA",
+            "sha256": digest,
+            "file_bytes": dst.stat().st_size,
+            **stats,
+        }
+        accepted.append(entry)
+        print(
+            f"  [ACCEPT] {dst.name:48s} n={stats['n_placeable']:3d} "
+            f"{stats['width_mm']:5.1f}x{stats['height_mm']:5.1f}mm "
+            f"({stats['env_grid_cells']:5d} cells) hpwl={stats['expert_hpwl_mm']:6.1f}mm "
+            f"lic=GPL-3.0 / CC-BY-SA",
+            flush=True,
+        )
+    return accepted
 
 
 def _fetch_repo_boards(
@@ -335,14 +506,17 @@ def _fetch_repo_boards(
     max_grid_cells: int,
 ) -> list[dict[str, Any]]:
     slug = repo_url.rstrip("/").replace(".git", "").split("github.com/")[-1]
-    clone_dir = tmp_root / re.sub(r"[^A-Za-z0-9_-]+", "_", slug)
-    if clone_dir.exists():
-        shutil.rmtree(clone_dir)
+    slug_safe = re.sub(r"[^A-Za-z0-9_-]+", "_", slug)
 
-    # Retry shallow blobless clone up to 2 times on transient network/502 errors.
+    # Retry shallow blobless clone up to 2 times using distinct temp dirs so
+    # an interrupted clone never causes "destination path already exists".
     cloned = False
     last_err = ""
+    clone_dir = tmp_root / f"{slug_safe}_try0"
     for attempt in range(2):
+        clone_dir = tmp_root / f"{slug_safe}_try{attempt}"
+        if clone_dir.exists():
+            shutil.rmtree(clone_dir, ignore_errors=True)
         res = _run(
             ["git", "clone", "--depth", "1", "--filter=blob:none", "--no-checkout", repo_url, str(clone_dir)],
             timeout=35,
@@ -351,8 +525,7 @@ def _fetch_repo_boards(
             cloned = True
             break
         last_err = res.stderr.strip().splitlines()[-1] if res.stderr.strip() else "clone failed"
-        if clone_dir.exists():
-            shutil.rmtree(clone_dir, ignore_errors=True)
+        shutil.rmtree(clone_dir, ignore_errors=True)
         time.sleep(1.5 * (attempt + 1))
 
     if not cloned:
@@ -394,10 +567,19 @@ def _fetch_repo_boards(
             print(f"  [NO-PCB] {slug}", flush=True)
             return []
 
-        # Prefer latest revision names when a repo has multiple rev folders.
+        # Prefer latest revision names when a repo has multiple rev folders,
+        # and deduplicate revisions of the same board within a repo.
         pcb_candidates.sort(reverse=True)
-        # Keep up to max_per_repo * 2 candidates so we only download a handful of blobs.
-        selected_paths = pcb_candidates[: max_per_repo * 2]
+        deduped_paths: list[str] = []
+        seen_rev_keys: set[str] = set()
+        for rel_path in pcb_candidates:
+            key = _board_revision_key(rel_path)
+            if key in seen_rev_keys:
+                continue
+            seen_rev_keys.add(key)
+            deduped_paths.append(rel_path)
+
+        selected_paths = deduped_paths[: max_per_repo * 2]
         checkout_targets = license_files[:2] + selected_paths
 
         co_res = _run(["git", "checkout", "HEAD", "--", *checkout_targets], cwd=clone_dir, timeout=60)
@@ -454,9 +636,9 @@ def _fetch_repo_boards(
             }
             accepted.append(entry)
             print(
-                f"  [ACCEPT] {dst.name:48s} n={stats['n_components']:3d} "
+                f"  [ACCEPT] {dst.name:48s} n={stats['n_placeable']:3d} "
                 f"{stats['width_mm']:5.1f}x{stats['height_mm']:5.1f}mm "
-                f"({stats['grid_cells_0p5mm']:5d} cells) hpwl={stats['expert_hpwl_mm']:6.1f}mm "
+                f"({stats['env_grid_cells']:5d} cells) hpwl={stats['expert_hpwl_mm']:6.1f}mm "
                 f"lic={detected_license}",
                 flush=True,
             )
@@ -471,17 +653,19 @@ def _write_sources_md(out_dir: Path, manifest: list[dict[str, Any]]) -> None:
         "# Open-Source KiCad PCB Dataset (`dataset/open_source/`)",
         "",
         f"Total validated boards: **{len(manifest)}** (all verified parseable by `pcb_parser`, "
-        "non-empty wirelength, bounded 0.5 mm grid size, and 100% feasible with 0 mm² overlap "
+        "non-empty wirelength, bounded grid size, and 100% feasible with 0 mm² overlap "
         "under `PcbPlacementEnv(n_rotations=4)`).",
         "",
-        "| File | Comps | Nets | Size (mm) | Grid @0.5mm | Expert HPWL | License | Source |",
+        "| File | Placeable | Nets | Size (mm) | Grid | Expert HPWL | License | Source |",
         "|---|---:|---:|---|---:|---:|---|---|",
     ]
-    for m in sorted(manifest, key=lambda x: (x["n_components"], x["filename"])):
+    for m in sorted(manifest, key=lambda x: (x.get("n_placeable", x["n_components"]), x["filename"])):
         repo_short = m["source_repo"].replace("https://github.com/", "")
+        n_plc = m.get("n_placeable", m["n_components"])
+        grid_n = m.get("env_grid_cells", m["grid_cells_0p5mm"])
         lines.append(
-            f"| `{m['filename']}` | {m['n_components']} | {m['n_nets']} | "
-            f"{m['width_mm']}×{m['height_mm']} | {m['grid_cells_0p5mm']} | "
+            f"| `{m['filename']}` | {n_plc} | {m['n_nets']} | "
+            f"{m['width_mm']}×{m['height_mm']} | {grid_n} | "
             f"{m['expert_hpwl_mm']} mm | {m['license']} | "
             f"[{repo_short}]({m['source_repo']}) (`{m['commit']}`) |"
         )
@@ -493,10 +677,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Fetch & validate open-source KiCad PCBs")
     parser.add_argument("--out-dir", default="dataset/open_source", help="Output directory")
     parser.add_argument("--existing-dir", default="dataset/base_raw", help="Existing boards dir (dedup)")
-    parser.add_argument("--max-boards", type=int, default=65, help="Target max boards to collect")
-    parser.add_argument("--min-comps", type=int, default=5, help="Minimum components per board")
+    parser.add_argument("--max-boards", type=int, default=80, help="Target max boards to collect")
+    parser.add_argument("--min-comps", type=int, default=6, help="Minimum placeable components per board")
     parser.add_argument("--max-comps", type=int, default=260, help="Maximum components per board")
     parser.add_argument("--max-grid-cells", type=int, default=42000, help="Max 0.5mm grid cells")
+    parser.add_argument(
+        "--skip-existing-repos",
+        action="store_true",
+        help="Skip repos that already contributed at least one board to MANIFEST.json",
+    )
+    parser.add_argument(
+        "--demos-only",
+        action="store_true",
+        help="Only fetch official KiCad demos via serial curl",
+    )
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -511,12 +705,15 @@ def main() -> None:
 
     manifest_path = out_dir / "MANIFEST.json"
     manifest: list[dict[str, Any]] = []
+    seen_repos: set[str] = set()
     if manifest_path.exists():
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             for item in manifest:
                 if item.get("sha256"):
                     seen_hashes.add(item["sha256"])
+                if item.get("source_repo"):
+                    seen_repos.add(item["source_repo"].rstrip("/").lower())
         except Exception:
             manifest = []
 
@@ -528,40 +725,68 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="scpt_fetch_") as tmp:
         tmp_root = Path(tmp)
-        for repo_url, lic_hint, subdir, max_repo in CURATED_REPOS:
-            if len(manifest) >= args.max_boards:
-                break
-            remaining = args.max_boards - len(manifest)
-            print(f"\n==> {repo_url}", flush=True)
-            try:
-                new_entries = _fetch_repo_boards(
-                    repo_url=repo_url,
-                    license_hint=lic_hint,
-                    subdir_filter=subdir,
-                    max_per_repo=min(max_repo, remaining),
-                    tmp_root=tmp_root,
-                    seen_hashes=seen_hashes,
-                    out_dir=out_dir,
-                    min_comps=args.min_comps,
-                    max_comps=args.max_comps,
-                    max_grid_cells=args.max_grid_cells,
-                )
-            except Exception as exc:
-                print(f"  [ERROR] {repo_url}: {exc}", flush=True)
-                new_entries = []
-            if new_entries:
-                manifest.extend(new_entries)
+
+        # 1) Official KiCad demos (serial curl, avoids cloning huge C++ repo)
+        if len(manifest) < args.max_boards and (
+            not args.skip_existing_repos
+            or "https://github.com/kicad/kicad-source-mirror" not in seen_repos
+        ):
+            demo_entries = _fetch_kicad_demos(
+                tmp_root=tmp_root,
+                seen_hashes=seen_hashes,
+                out_dir=out_dir,
+                min_comps=args.min_comps,
+                max_comps=args.max_comps,
+                max_grid_cells=args.max_grid_cells,
+                remaining=args.max_boards - len(manifest),
+            )
+            if demo_entries:
+                manifest.extend(demo_entries)
                 manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        # 2) Curated GitHub open-source hardware repositories
+        if not args.demos_only:
+            for repo_url, lic_hint, subdir, max_repo in CURATED_REPOS:
+                if len(manifest) >= args.max_boards:
+                    break
+                norm_repo = repo_url.rstrip("/").removesuffix(".git").lower()
+                if args.skip_existing_repos and norm_repo in seen_repos:
+                    continue
+                remaining = args.max_boards - len(manifest)
+                print(f"\n==> {repo_url}", flush=True)
+                try:
+                    new_entries = _fetch_repo_boards(
+                        repo_url=repo_url,
+                        license_hint=lic_hint,
+                        subdir_filter=subdir,
+                        max_per_repo=min(max_repo, remaining),
+                        tmp_root=tmp_root,
+                        seen_hashes=seen_hashes,
+                        out_dir=out_dir,
+                        min_comps=args.min_comps,
+                        max_comps=args.max_comps,
+                        max_grid_cells=args.max_grid_cells,
+                    )
+                except Exception as exc:
+                    print(f"  [ERROR] {repo_url}: {exc}", flush=True)
+                    new_entries = []
+                if new_entries:
+                    manifest.extend(new_entries)
+                    seen_repos.add(norm_repo)
+                    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     _write_sources_md(out_dir, manifest)
 
     # Print size-bucket summary.
-    small = [m for m in manifest if m["n_components"] <= 20]
-    med = [m for m in manifest if 21 <= m["n_components"] <= 80]
-    large = [m for m in manifest if m["n_components"] > 80]
+    def _n(m: dict[str, Any]) -> int:
+        return int(m.get("n_placeable", m["n_components"]))
+
+    small = [m for m in manifest if _n(m) <= 20]
+    med = [m for m in manifest if 21 <= _n(m) <= 80]
+    large = [m for m in manifest if _n(m) > 80]
     print("\n" + "=" * 72)
     print(f"Fetch complete! Total boards in {out_dir}: {len(manifest)}")
-    print(f"  Small  ( 5– 20 comps): {len(small)}")
+    print(f"  Small  ( 6– 20 comps): {len(small)}")
     print(f"  Medium (21– 80 comps): {len(med)}")
     print(f"  Large  (81–260 comps): {len(large)}")
     print(f"  Manifest: {manifest_path}")
