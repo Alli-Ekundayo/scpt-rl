@@ -302,13 +302,20 @@ def _component_net_info(design: dict[str, Any]) -> dict[int, dict[str, dict[str,
 
 def _component_position(design: dict[str, Any], component_idx: int) -> tuple[float, float]:
     positions = design.get("placement", {}).get("positions", [])
-    if component_idx >= len(positions):
-        return 0.0, 0.0
-    pos = positions[component_idx]
-    if not pos:
-        return 0.0, 0.0
-    xy = pos.get("position", [0.0, 0.0])
-    return float(xy[0]), float(xy[1])
+    if 0 <= component_idx < len(positions):
+        pos = positions[component_idx]
+        if pos:
+            xy = pos.get("position", [0.0, 0.0])
+            return float(xy[0]), float(xy[1])
+    # For unplaced active components, measure placed offsets relative to the
+    # board center rather than raw KiCad origin (0, 0) so pair features are
+    # translation-invariant across boards and D4 augmentations.
+    bounds = design.get("board", {}).get("bounds", {}) or {}
+    bx = float(bounds.get("x", 0.0))
+    by = float(bounds.get("y", 0.0))
+    bw = float(bounds.get("w", 0.0))
+    bh = float(bounds.get("h", 0.0))
+    return bx + bw * 0.5, by + bh * 0.5
 
 
 def _board_scale(design: dict[str, Any]) -> float:

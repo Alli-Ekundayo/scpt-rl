@@ -185,6 +185,7 @@ pub fn build_board_output(
             kicad_version: raw_pcb.version.clone(),
             generator: raw_pcb.generator.clone(),
             thickness_mm: raw_pcb.thickness_mm,
+            bottom_copper_layer: raw_pcb.layers.get(&31).cloned(),
         },
         board_geometry: BoardGeometry {
             bounding_box,

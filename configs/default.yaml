@@ -1,10 +1,11 @@
-# SCPT-RL default training configuration
+# SCPT-RL v3 default training configuration
 # Override with --config to point at a custom file.
 
 # ── Reproducibility & Compute ─────────────────────────────────────────────
 seed: 42
-precision: auto               # auto -> bf16 on Ampere+/Hopper CUDA, fp32 on CPU/MPS
-allow_tf32: true              # enable TF32 matmul/cuDNN on Ampere+ GPUs
+precision: auto               # auto -> bf16 on Ampere+/Hopper CUDA (logit_head always fp32)
+eval_precision: fp32          # held-out greedy eval & best.pt selection in strict IEEE fp32
+allow_tf32: true              # enable TF32 matmul/cuDNN during training (disabled during fp32 eval)
 
 # ── W&B (Weights & Biases) ────────────────────────────────────────────────
 wandb_project: scpt-rl
@@ -21,9 +22,14 @@ env:
     - dataset/base_raw/Blixten.kicad_pcb
     - dataset/base_raw/voltage_datalogger_adc0.kicad_pcb
 
-  grid_resolution_mm: 0.5     # grid cell size in mm
-  min_spacing_mm: 0.2         # DRC clearance threshold for the cost function
+  grid_resolution_mm: 0.5     # base grid cell size in mm
+  max_grid_cells: 12000       # adaptive grid cap so large boards stay within ~48k actions
+  min_spacing_mm: 0.2         # DRC clearance threshold for soft courtyard spacing cost
   n_rotations: 4              # discrete orientations {0, 90, 180, 270} deg
+  mask_geometry: pad_hull     # hard mask enforces physical same-side pad-hull non-overlap
+  filter_non_components: true # exclude 0-pad graphic logos & Vias:* stitching-via footprints
+  normalize_hpwl_by_expert: true      # per-step telescoping ΔHPWL / (expert_hpwl / N) -> expert = 1.0
+  clearance_excess_over_expert: true  # soft courtyard c_clearance above 1.1x expert courtyard density
   expert_cut_cost: 1.0        # baseline partition-cut cost (b_partition = 1.15×)
   infeasible_penalty: 15.0    # penalty added when no legal cell remains
   # Weight of the centroid-spread shaping term in the per-step reward.
@@ -37,32 +43,41 @@ model:
   n_heads: 8                  # number of cross-attention heads
   n_layers: 4                 # number of cross-attention layers
   gnn_layers: 2               # heterogeneous Component <-> Pad <-> Net MP layers
-  max_query_tokens: 65536     # query chunk budget (B * chunk_L); 16× fewer chunks on ATMEGA
+  max_query_tokens: 65536     # query chunk budget (B * chunk_L)
 
 # ── Behavioural Cloning warm-start ────────────────────────────────────────
 bc:
-  # Training boards for BC pretraining (disjoint from val_board_paths).
+  # Training boards for BC pretraining (all 6 training boards, strictly disjoint from val/eval).
   board_paths:
     - dataset/base_raw/bistable_oscillator_with_555_timer_and_ldo_2lyr_setup_00.kicad_pcb
     - dataset/base_raw/PModBoard.kicad_pcb
     - dataset/base_raw/tc_logger_mcu.kicad_pcb
     - dataset/base_raw/voltage_datalogger_adc0.kicad_pcb
+    - dataset/base_raw/Blixten.kicad_pcb
+    - dataset/base_raw/ATMEGA328_Motor_Board.kicad_pcb
 
-  # Held-out boards for BC validation & PPO drift monitoring (never trained on).
+  # Held-out boards for BC validation, early stopping, and PPO drift monitoring.
   val_board_paths:
     - dataset/base_raw/tc_logger_max232.kicad_pcb
     - dataset/base_raw/tc_logger_max31856.kicad_pcb
     - dataset/base_raw/tc_logger_silabs.kicad_pcb
     - dataset/base_raw/voltage_datalogger_adc2.kicad_pcb
     - dataset/base_raw/voltage_datalogger_afe.kicad_pcb
+    - dataset/base_raw/Driverino-Shield.kicad_pcb
 
-  epochs: 20                  # passes over the full BC dataset
-  lr: 3.0e-4                  # Adam learning rate for BC
+  epochs: 25                  # max passes over BC dataset (with val early stopping)
+  lr: 3.0e-4                  # AdamW learning rate for BC
+  weight_decay: 1.0e-4        # L2 regularization to prevent coordinate memorisation
+  batch_size: 32              # gradient accumulation batch size
+  augment_d4: true            # 8x D4 dihedral (rotations x flips) geometric augmentation
+  spatial_label_sigma_cells: 1.5 # Gaussian soft target around expert cell (cells)
+  patience: 5                 # restore best val-loss weights after N non-improving epochs
+  max_steps_per_board_per_epoch: 64 # balance small vs large boards within each BC epoch
 
 # ── Held-out Evaluation & Best-Checkpoint Selection ───────────────────────
 eval:
-  # Disjoint held-out boards (5 small + 2 large) used for periodic greedy eval
-  # and saving checkpoints/best.pt.
+  # Disjoint held-out boards (5 small + 2 large) used for periodic fp32 greedy eval
+  # and saving checkpoints/best.pt. ciaa_acc remains completely untouched for final test.
   board_paths:
     - dataset/base_raw/tc_logger_max232.kicad_pcb
     - dataset/base_raw/tc_logger_max31856.kicad_pcb
@@ -75,19 +90,24 @@ eval:
 # ── PPO-EAL ───────────────────────────────────────────────────────────────
 ppo:
   n_outer_iters: 1000         # number of (collect → update) outer iterations
-  n_steps_per_iter: 128       # environment steps collected per outer iter
+  n_steps_per_iter: 128       # minimum environment steps collected per outer iter
+  finish_episode: true        # always finish the active episode on-policy (full ATMEGA episodes)
+  max_steps_per_iter: 512     # safety cap on rollout length for very large boards
+  board_sampling: proportional # smooth weighted scheduling proportional to N^power
+  board_sampling_power: 0.75  # ~55% ATMEGA, ~26% Blixten, ~18% small boards
 
-  # PPO core
+  # PPO core (conservative step size targeting clip_frac 0.05–0.15)
   clip_eps: 0.2               # PPO clipping epsilon
   gamma: 0.99                 # discount factor
   gae_lambda: 0.95            # GAE lambda
-  lr: 5.0e-5                  # conservative policy/encoder LR after BC
+  lr: 2.0e-5                  # conservative policy/encoder LR (down from 5e-5)
   critic_lr: 3.0e-4           # reward critic LR
   constraint_critic_lr: 1.0e-4 # constraint critic LR
   critic_warmup_iters: 12     # critic-only warmup iterations before policy updates
   kl_coef: 0.05               # KL(pi || pi_BC) anchor weight
-  epochs: 4                   # PPO epochs per outer iteration
+  epochs: 2                   # PPO epochs per outer iteration (down from 4)
   minibatch_size: 64          # mini-batch size within each PPO epoch
+  target_kl: 0.015            # early-stop PPO epochs when approx_kl > 1.5 * target_kl
 
   # Augmented Lagrangian
   sigma: 1.0                  # AL quadratic penalty coefficient
@@ -98,11 +118,11 @@ ppo:
     - c_clearance
     # - c_partition             # deferred until pcb_parser exposes partition-cut
 
-  # Per-step normalized budgets matching j_c units:
-  # - c_hpwl: incremental HPWL / board_diag per step (expert mean ≈ 0.35, random ≈ 0.47)
-  # - c_clearance: pairwise clearance violation area / board_area per step
+  # Scale-invariant budgets matching v3 j_c units:
+  # - c_hpwl: telescoping ΔHPWL / (expert_hpwl / N) -> expert = 1.0 on every board size
+  # - c_clearance: excess same-side courtyard violation area / board_area above 1.1x expert
   constraint_budgets:
-    c_hpwl: 0.35
+    c_hpwl: 1.0
     c_clearance: 0.002
 
   # Dual ascent (per-constraint step size calibrated to phi scale)
@@ -113,6 +133,6 @@ ppo:
   dual_max_lambda: 5.0        # cap λ so constraint penalties cannot crush reward gradients
 
   # Checkpointing, held-out eval + logging
-  eval_interval: 50           # run held-out greedy eval & update best.pt every N iters
+  eval_interval: 50           # run held-out fp32 greedy eval & update best.pt every N iters
   checkpoint_interval: 100    # save periodic checkpoint every N outer iters
   log_interval: 10            # log to stdout every N outer iters

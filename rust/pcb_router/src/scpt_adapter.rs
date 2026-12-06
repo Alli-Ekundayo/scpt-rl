@@ -127,7 +127,8 @@ struct ScptPlacementEntry {
 // ---------------------------------------------------------------------------
 
 fn rotate(v: (f64, f64), rotation_deg: f64) -> (f64, f64) {
-    let rad = rotation_deg.to_radians();
+    // KiCad PCB convention: +x right, +y down, positive rotation is CCW on screen.
+    let rad = (-rotation_deg).to_radians();
     let c = rad.cos();
     let s = rad.sin();
     (v.0 * c - v.1 * s, v.0 * s + v.1 * c)

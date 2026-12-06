@@ -188,7 +188,8 @@ def test_env_with_4_rotations_applies_rotation_and_emits_episode_metrics():
     assert "episode_metrics" in info
     em = info["episode_metrics"]
     assert em["infeasible"] is False
-    assert em["final_overlap_mm2"] == 0.0, f"Minkowski mask should prevent overlap, got {em['final_overlap_mm2']}"
+    assert em["final_pad_overlap_mm2"] == 0.0, f"Pad-hull mask should prevent copper overlap, got {em['final_pad_overlap_mm2']}"
+    assert em["final_overlap_mm2"] >= 0.0
     assert em["final_hpwl_mm"] >= 0.0
     assert em["expert_hpwl_mm"] >= 0.0
     assert em["placed_fraction"] == 1.0

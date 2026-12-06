@@ -33,11 +33,25 @@ fn hpwl_incremental(design_json: &str, moved_ref_des: &str) -> PyResult<f64> {
     Ok(geometry::hpwl_incremental(&d, moved_ref_des))
 }
 
-/// Clearance cost — sum of pairwise courtyard overlaps after expansion.
+/// Exact telescoping partial-HPWL delta for placing `active_comp_idx`.
+#[pyfunction]
+fn hpwl_partial_delta(design_json: &str, active_comp_idx: usize) -> PyResult<f64> {
+    let d = deserialize_design(design_json)?;
+    Ok(geometry::hpwl_partial_delta(&d, active_comp_idx))
+}
+
+/// Clearance cost — sum of same-side pairwise courtyard overlaps after expansion.
 #[pyfunction]
 fn clearance_cost(design_json: &str, min_spacing: f64) -> PyResult<f64> {
     let d = deserialize_design(design_json)?;
     Ok(geometry::clearance_cost(&d, min_spacing))
+}
+
+/// Pad-hull overlap cost — sum of same-side pairwise pad-hull AABB overlaps.
+#[pyfunction]
+fn pad_overlap_cost(design_json: &str, min_spacing: f64) -> PyResult<f64> {
+    let d = deserialize_design(design_json)?;
+    Ok(geometry::pad_overlap_cost(&d, min_spacing))
 }
 
 fn deserialize_design(json: &str) -> PyResult<ir::PcbDesign> {
@@ -50,6 +64,8 @@ fn pcb_parser(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_kicad_pcb, m)?)?;
     m.add_function(wrap_pyfunction!(hpwl, m)?)?;
     m.add_function(wrap_pyfunction!(hpwl_incremental, m)?)?;
+    m.add_function(wrap_pyfunction!(hpwl_partial_delta, m)?)?;
     m.add_function(wrap_pyfunction!(clearance_cost, m)?)?;
+    m.add_function(wrap_pyfunction!(pad_overlap_cost, m)?)?;
     Ok(())
 }

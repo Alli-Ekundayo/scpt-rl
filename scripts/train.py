@@ -171,14 +171,23 @@ def _build_bc_cfg(cfg: SimpleNamespace) -> SimpleNamespace:
     """Construct the bc_cfg namespace needed by BCDataset / bc_pretrain / eval_bc_loss."""
     return SimpleNamespace(
         grid_resolution_mm=cfg.env.grid_resolution_mm,
+        max_grid_cells=getattr(cfg.env, "max_grid_cells", None),
         min_spacing_mm=cfg.env.min_spacing_mm,
         n_rotations=max(1, int(getattr(cfg.env, "n_rotations", 1))),
+        mask_geometry=getattr(cfg.env, "mask_geometry", "pad_hull"),
+        filter_non_components=bool(getattr(cfg.env, "filter_non_components", True)),
         d=cfg.model.d,
         pair_dim=cfg.model.pair_dim,
         epochs=getattr(cfg.bc, "epochs", 1),
         lr=getattr(cfg.bc, "lr", 1e-3),
+        weight_decay=float(getattr(cfg.bc, "weight_decay", 0.0)),
         bc_batch_size=getattr(cfg.bc, "batch_size", 32),
+        augment_d4=bool(getattr(cfg.bc, "augment_d4", False)),
+        spatial_label_sigma_cells=float(getattr(cfg.bc, "spatial_label_sigma_cells", 0.0)),
+        patience=getattr(cfg.bc, "patience", None),
+        max_steps_per_board_per_epoch=getattr(cfg.bc, "max_steps_per_board_per_epoch", None),
         precision=getattr(cfg, "precision", "auto"),
+        eval_precision=getattr(cfg, "eval_precision", "fp32"),
     )
 
 
@@ -212,15 +221,25 @@ def run_bc_phase(
     val_dataset = None
     if val_board_paths:
         logger.info("Building held-out BC val dataset from %d board(s)…", len(val_board_paths))
-        val_dataset = BCDataset(board_paths=val_board_paths, cfg=bc_cfg)
+        # Never augment the validation split — keep val loss directly comparable to uniform baseline.
+        val_cfg = SimpleNamespace(**vars(bc_cfg))
+        val_cfg.augment_d4 = False
+        val_cfg.spatial_label_sigma_cells = 0.0
+        val_cfg.precision = getattr(bc_cfg, "eval_precision", "fp32")
+        val_dataset = BCDataset(board_paths=val_board_paths, cfg=val_cfg)
         logger.info("BC val dataset: %d episodes, %d steps", len(val_dataset), len(val_dataset.all_steps()))
 
     train_baseline = uniform_bc_loss(train_dataset)
-    history = bc_pretrain(policy, train_dataset, bc_cfg, encoder=encoder) or []
+    history = bc_pretrain(
+        policy, train_dataset, bc_cfg, encoder=encoder, val_dataset=val_dataset
+    ) or []
 
-    train_eval_loss = eval_bc_loss(policy, train_dataset, bc_cfg, encoder=encoder)
+    eval_cfg = SimpleNamespace(**vars(bc_cfg))
+    eval_cfg.spatial_label_sigma_cells = 0.0
+    eval_cfg.precision = getattr(bc_cfg, "eval_precision", "fp32")
+    train_eval_loss = eval_bc_loss(policy, train_dataset, eval_cfg, encoder=encoder)
     if val_dataset is not None and len(val_dataset.all_steps()) > 0:
-        val_loss = eval_bc_loss(policy, val_dataset, bc_cfg, encoder=encoder)
+        val_loss = eval_bc_loss(policy, val_dataset, eval_cfg, encoder=encoder)
         val_baseline = uniform_bc_loss(val_dataset)
         eval_split = "val"
     else:
@@ -267,7 +286,7 @@ def run_bc_phase(
 # ---------------------------------------------------------------------------
 
 def _summarize_completed_episodes(completed: list[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregate completed-episode return, HPWL, ratio, overlap, and infeasibility."""
+    """Aggregate completed-episode return, HPWL (feasible only), overlap, and infeasibility."""
     if not completed:
         return {
             "episodes_completed": 0,
@@ -275,12 +294,18 @@ def _summarize_completed_episodes(completed: list[dict[str, Any]]) -> dict[str, 
             "episode_hpwl_mm_mean": None,
             "episode_hpwl_ratio_mean": None,
             "episode_overlap_mm2_mean": None,
+            "episode_pad_overlap_mm2_mean": None,
+            "episode_placed_fraction_mean": None,
             "episode_infeasible_rate": None,
         }
     rets = [float(e["return"]) for e in completed if e.get("return") is not None]
-    hpwls = [float(e["final_hpwl_mm"]) for e in completed if e.get("final_hpwl_mm") is not None]
-    ratios = [float(e["hpwl_ratio"]) for e in completed if e.get("hpwl_ratio") is not None]
+    # Only average HPWL metrics across COMPLETE (feasible) placements.
+    feasible = [e for e in completed if not e.get("infeasible", False)]
+    hpwls = [float(e["final_hpwl_mm"]) for e in feasible if e.get("final_hpwl_mm") is not None]
+    ratios = [float(e["hpwl_ratio"]) for e in feasible if e.get("hpwl_ratio") is not None]
     ovs = [float(e["final_overlap_mm2"]) for e in completed if e.get("final_overlap_mm2") is not None]
+    pad_ovs = [float(e["final_pad_overlap_mm2"]) for e in completed if e.get("final_pad_overlap_mm2") is not None]
+    placed_fracs = [float(e["placed_fraction"]) for e in completed if e.get("placed_fraction") is not None]
     infeas = [1.0 if e.get("infeasible", False) else 0.0 for e in completed]
     return {
         "episodes_completed": len(completed),
@@ -288,6 +313,8 @@ def _summarize_completed_episodes(completed: list[dict[str, Any]]) -> dict[str, 
         "episode_hpwl_mm_mean": (sum(hpwls) / len(hpwls)) if hpwls else None,
         "episode_hpwl_ratio_mean": (sum(ratios) / len(ratios)) if ratios else None,
         "episode_overlap_mm2_mean": (sum(ovs) / len(ovs)) if ovs else None,
+        "episode_pad_overlap_mm2_mean": (sum(pad_ovs) / len(pad_ovs)) if pad_ovs else None,
+        "episode_placed_fraction_mean": (sum(placed_fracs) / len(placed_fracs)) if placed_fracs else None,
         "episode_infeasible_rate": (sum(infeas) / len(infeas)) if infeas else None,
     }
 
@@ -306,23 +333,32 @@ def _run_heldout_eval(
     log_path: Path | None,
     use_wandb: bool,
 ) -> None:
-    """Evaluate greedy policy on held-out boards, log metrics, and update best.pt."""
+    """Evaluate greedy policy on held-out boards in fp32, log metrics, and update best.pt."""
     if not eval_envs:
         return
     from scpt.training.eval_utils import evaluate_policy_on_boards
 
-    precision = getattr(cfg, "precision", "auto")
-    summary = evaluate_policy_on_boards(
-        policy=policy,
-        encoder=encoder,
-        envs_or_paths=eval_envs,
-        env_cfg=None,
-        d=cfg.model.d,
-        pair_dim=cfg.model.pair_dim,
-        stochastic=False,
-        n_episodes=1,
-        precision=precision,
-    )
+    # Default held-out greedy eval to true IEEE fp32 (no bf16 / no TF32 truncation)
+    # so greedy argmax and best.pt selection are strictly reproducible.
+    eval_precision = str(getattr(cfg, "eval_precision", "fp32"))
+    prev_tf32 = bool(getattr(cfg, "allow_tf32", True))
+    if eval_precision == "fp32":
+        configure_torch_backends(allow_tf32=False)
+    try:
+        summary = evaluate_policy_on_boards(
+            policy=policy,
+            encoder=encoder,
+            envs_or_paths=eval_envs,
+            env_cfg=None,
+            d=cfg.model.d,
+            pair_dim=cfg.model.pair_dim,
+            stochastic=False,
+            n_episodes=1,
+            precision=eval_precision,
+        )
+    finally:
+        if eval_precision == "fp32":
+            configure_torch_backends(allow_tf32=prev_tf32)
     score = float(summary["selection_score"])
     is_best = score < best_state["score"]
     if is_best:
@@ -401,6 +437,43 @@ def _run_heldout_eval(
             pass
 
 
+class _SmoothWeightedBoardScheduler:
+    """Deterministic smooth weighted round-robin scheduler over training boards.
+
+    Guarantees each board receives its exact target share in every window without
+    random droughts. With ``mode="round_robin"`` (or ``power=0``), reduces to
+    plain 1:1 round-robin. With ``mode="proportional"``, weights each board by
+    ``n_placeable ** power`` (e.g. ``power=0.75``) so large boards receive the
+    majority of PPO updates instead of being starved by 4-9 part boards.
+    """
+
+    def __init__(self, envs: list, mode: str = "proportional", power: float = 0.75):
+        self.envs = list(envs)
+        self.mode = str(mode).strip().lower()
+        if self.mode == "round_robin" or power <= 0.0:
+            self.weights = [1.0 for _ in self.envs]
+        else:
+            self.weights = [
+                float(max(getattr(e, "n_placeable", 1), 1)) ** float(power)
+                for e in self.envs
+            ]
+        self._total = sum(self.weights) or 1.0
+        self._current = [0.0 for _ in self.envs]
+
+    def next_env(self, outer_iter: int):
+        if self.mode == "round_robin":
+            return self.envs[outer_iter % len(self.envs)]
+        best_idx = 0
+        best_val = float("-inf")
+        for i, w in enumerate(self.weights):
+            self._current[i] += w
+            if self._current[i] > best_val:
+                best_val = self._current[i]
+                best_idx = i
+        self._current[best_idx] -= self._total
+        return self.envs[best_idx]
+
+
 def run_ppo_phase(
     encoder,
     policy: torch.nn.Module,
@@ -439,6 +512,9 @@ def run_ppo_phase(
         kl_coef=getattr(cfg.ppo, "kl_coef", 0.0),
         epochs=cfg.ppo.epochs,
         minibatch_size=cfg.ppo.minibatch_size,
+        finish_episode=bool(getattr(cfg.ppo, "finish_episode", False)),
+        max_steps_per_iter=getattr(cfg.ppo, "max_steps_per_iter", None),
+        target_kl=getattr(cfg.ppo, "target_kl", None),
         dual_alpha=dual_alpha_raw,
         dual_ema_decay=cfg.ppo.dual_ema_decay,
         dual_max_lambda=float(getattr(cfg.ppo, "dual_max_lambda", 100.0)),
@@ -522,7 +598,13 @@ def run_ppo_phase(
         else (list(cfg.bc.board_paths) if hasattr(cfg, "bc") and hasattr(cfg.bc, "board_paths") else [])
     )
 
-    logger.info("PPO-EAL: %d outer iters × %d steps/iter", n_iters, n_steps)
+    board_sampling = str(getattr(cfg.ppo, "board_sampling", "round_robin"))
+    board_sampling_power = float(getattr(cfg.ppo, "board_sampling_power", 0.75))
+    scheduler = _SmoothWeightedBoardScheduler(envs, mode=board_sampling, power=board_sampling_power)
+    logger.info(
+        "PPO-EAL: %d outer iters × %d steps/iter (finish_episode=%s, sampling=%s, power=%.2f, target_kl=%s)",
+        n_iters, n_steps, ppo_cfg.finish_episode, board_sampling, board_sampling_power, ppo_cfg.target_kl,
+    )
 
     last_iter = start_iter
     for outer_iter in range(start_iter, n_iters):
@@ -531,8 +613,7 @@ def run_ppo_phase(
             break
         t0 = time.perf_counter()
 
-        # Round-robin over training envs each outer iter.
-        env = envs[outer_iter % len(envs)]
+        env = scheduler.next_env(outer_iter)
         board_stem = Path(getattr(env, "board_path", f"env{outer_iter % len(envs)}")).stem
         try:
             diag = trainer.update(env, n_steps=n_steps)
@@ -581,11 +662,16 @@ def run_ppo_phase(
                 "ppo/kl_to_bc": diag.get("kl_to_bc", 0.0),
                 "ppo/approx_kl": diag.get("approx_kl", 0.0),
                 "ppo/clip_frac": diag.get("clip_frac", 0.0),
+                "ppo/epochs_run": diag.get("epochs_run", cfg.ppo.epochs),
+                "ppo/early_stopped_kl": bool(diag.get("early_stopped_kl", False)),
+                "ppo/rollout_steps": diag.get("rollout_steps", n_steps),
                 "ppo/critic_warmup": bool(diag.get("critic_warmup", False)),
                 "ppo/episode_return_mean": ep_summary["episode_return_mean"],
                 "ppo/episode_hpwl_mm_mean": ep_summary["episode_hpwl_mm_mean"],
                 "ppo/episode_hpwl_ratio_mean": ep_summary["episode_hpwl_ratio_mean"],
                 "ppo/episode_overlap_mm2_mean": ep_summary["episode_overlap_mm2_mean"],
+                "ppo/episode_pad_overlap_mm2_mean": ep_summary["episode_pad_overlap_mm2_mean"],
+                "ppo/episode_placed_fraction_mean": ep_summary["episode_placed_fraction_mean"],
                 "ppo/episode_infeasible_rate": ep_summary["episode_infeasible_rate"],
                 "ppo/episodes_completed": ep_summary["episodes_completed"],
             }
@@ -627,6 +713,9 @@ def run_ppo_phase(
                     from scpt.training.bc_pretrain import BCDataset, eval_bc_loss as _eval_bc_loss
                     if bc_drift_ds is None:
                         bc_drift_cfg = _build_bc_cfg(cfg)
+                        bc_drift_cfg.augment_d4 = False
+                        bc_drift_cfg.spatial_label_sigma_cells = 0.0
+                        bc_drift_cfg.precision = getattr(bc_drift_cfg, "eval_precision", "fp32")
                         bc_drift_ds = BCDataset(board_paths=bc_drift_paths, cfg=bc_drift_cfg)
                     if len(bc_drift_ds) > 0:
                         _bc_loss = _eval_bc_loss(policy, bc_drift_ds, bc_drift_cfg, encoder=encoder)
@@ -681,8 +770,13 @@ def _build_envs(board_paths: list[str], cfg: SimpleNamespace):
         from scpt.env.pcb_env import EnvConfig, PcbPlacementEnv
         env_cfg = EnvConfig(
             grid_resolution_mm=cfg.env.grid_resolution_mm,
+            max_grid_cells=getattr(cfg.env, "max_grid_cells", None),
             min_spacing_mm=cfg.env.min_spacing_mm,
             n_rotations=max(1, int(getattr(cfg.env, "n_rotations", 1))),
+            mask_geometry=getattr(cfg.env, "mask_geometry", "pad_hull"),
+            filter_non_components=bool(getattr(cfg.env, "filter_non_components", True)),
+            normalize_hpwl_by_expert=bool(getattr(cfg.env, "normalize_hpwl_by_expert", True)),
+            clearance_excess_over_expert=bool(getattr(cfg.env, "clearance_excess_over_expert", True)),
             expert_cut_cost=getattr(cfg.env, "expert_cut_cost", 1.0),
             infeasible_penalty=getattr(cfg.env, "infeasible_penalty", 15.0),
             spread_shaping_weight=getattr(cfg.env, "spread_shaping_weight", 0.1),

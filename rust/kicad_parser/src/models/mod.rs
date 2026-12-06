@@ -30,6 +30,10 @@ pub struct BoardMetadata {
     pub generator: Option<String>,
     /// Board thickness in millimeters.
     pub thickness_mm: f64,
+    /// Canonical bottom copper layer name from the `(layers ...)` table (layer ID 31),
+    /// e.g. `"B.Cu"` or `"BOT_L12.Sig"`.
+    #[serde(default)]
+    pub bottom_copper_layer: Option<String>,
 }
 
 /// Physical board boundaries, keepout areas, and mechanical features.

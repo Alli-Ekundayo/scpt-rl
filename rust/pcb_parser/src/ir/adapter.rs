@@ -76,7 +76,11 @@ pub fn board_output_to_pcb_design(bo: BoardOutput) -> PcbDesign {
     // Diff pairs: collect unique partner pairs from nets with diff_pair_partner.
     let diff_pairs = collect_diff_pairs(&bo.nets);
 
-    let placement = build_placement_state(&bo.components, &components);
+    let placement = build_placement_state(
+        &bo.components,
+        &components,
+        bo.metadata.bottom_copper_layer.as_deref(),
+    );
 
     PcbDesign {
         board,
@@ -129,6 +133,7 @@ fn convert_component(cr: &ComponentRecord) -> Component {
         },
         value: cr.value.clone(),
         netclass_hint: Some(cr.attributes.join(",")).filter(|s| !s.is_empty()),
+        footprint_name: Some(cr.footprint_name.clone()).filter(|s| !s.is_empty()),
     }
 }
 
@@ -137,6 +142,7 @@ fn convert_pad(pr: &PinRecord) -> Pad {
         net_name: pr.net_name.clone(),
         shape: pad_shape_from_str(&pr.pad_shape),
         local_pos: Vec2(pr.local_position.x, pr.local_position.y),
+        size: Some(Vec2(pr.size_mm.x, pr.size_mm.y)),
         drill: pr.drill_mm.map(|d| d.x), // v1: circular drill only
         layers: layers_from_pad_type(&pr.pad_type, &pr.pad_shape),
         electrical_proxy: pin_electrical_proxy(&pr.electrical_type),
@@ -181,9 +187,10 @@ fn polygon_from_points(pts: &[Point2D]) -> Polygon {
 }
 
 /// Inverse-transform world-space courtyard points back into the component's
-/// local footprint frame (undoing `kicad_parser::geometry::transform_local_to_world`).
+/// local footprint frame (undoing `kicad_parser::geometry::transform_local_to_world`,
+/// which rotates by `-orientation_deg` in KiCad's y-down CCW convention).
 fn world_to_local_polygon(pts: &[Point2D], pos: Point2D, orientation_deg: f64) -> Polygon {
-    let rad = (-orientation_deg).to_radians();
+    let rad = orientation_deg.to_radians();
     let c = rad.cos();
     let s = rad.sin();
     Polygon {
@@ -326,9 +333,39 @@ fn collect_diff_pairs(nets: &[NetRecord]) -> Vec<String> {
     out
 }
 
+fn is_bottom_copper_layer(layer: &str, bottom_copper_layer: Option<&str>) -> bool {
+    if layer.eq_ignore_ascii_case("B.Cu") || layer.eq_ignore_ascii_case("Back") {
+        return true;
+    }
+    if let Some(bl) = bottom_copper_layer {
+        if !bl.is_empty() && layer.eq_ignore_ascii_case(bl) {
+            return true;
+        }
+    }
+    false
+}
+
+fn points_aabb_area(pts: &[Point2D]) -> f64 {
+    if pts.is_empty() {
+        return 0.0;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for p in pts {
+        if p.x < min_x { min_x = p.x; }
+        if p.x > max_x { max_x = p.x; }
+        if p.y < min_y { min_y = p.y; }
+        if p.y > max_y { max_y = p.y; }
+    }
+    ((max_x - min_x).max(0.0)) * ((max_y - min_y).max(0.0))
+}
+
 fn build_placement_state(
     original_components: &[ComponentRecord],
     _scpt_components: &[Component],
+    bottom_copper_layer: Option<&str>,
 ) -> PlacementState {
     let positions: Vec<Option<Placement>> = original_components
         .iter()
@@ -338,17 +375,19 @@ fn build_placement_state(
                 component_idx: i,
                 position: Vec2(c.position.x, c.position.y),
                 rotation_deg: c.orientation_deg,
-                bottom_layer: c.layer.eq_ignore_ascii_case("B.Cu"),
+                bottom_layer: is_bottom_copper_layer(&c.layer, bottom_copper_layer),
             })
         })
         .collect();
 
     // Area-descending placement order, ties broken by ref_des ascending.
-    // Fall back to bounding_box area when a footprint has no *.CrtYd polygon.
+    // Use AABB area of courtyard points (NOT shoelace polygon area, which cancels
+    // to ~0 on unordered fp_line segment pairs and previously scheduled large QFNs
+    // like Blixten U4 dead last). Fall back to bounding_box area when courtyard is empty.
     let comp_area = |c: &ComponentRecord| -> f64 {
-        let poly_area = polygon_from_points(&c.courtyard_polygon).area();
-        if poly_area > 0.0 {
-            poly_area
+        let crtyd_aabb = points_aabb_area(&c.courtyard_polygon);
+        if crtyd_aabb > 0.0 {
+            crtyd_aabb
         } else {
             let w = (c.bounding_box.max_x - c.bounding_box.min_x).max(0.0);
             let h = (c.bounding_box.max_y - c.bounding_box.min_y).max(0.0);
@@ -549,5 +588,48 @@ mod tests {
             (overlap - 8.0).abs() < 1e-6,
             "two 4x2 parts at the exact same point must give overlap 8.0 mm^2, got {overlap}"
         );
+    }
+
+    #[test]
+    fn test_adapter_custom_bottom_layer_31_and_unordered_fp_line_aabb_order() {
+        // Layer 31 has a custom name ("BOT_L12.Sig"), and U_BIG has 4 unordered
+        // fp_line courtyard segments whose shoelace polygon area cancels to ~0.
+        const PCB_CUSTOM: &str = r#"
+(kicad_pcb (version 20240101) (generator pcbnew)
+  (layers
+    (0 TOP_L1.Sig mixed)
+    (31 BOT_L12.Sig mixed hide)
+  )
+  (net 1 "N1")
+  (module Small:R_0402 (layer BOT_L12.Sig) (at 10 10 0)
+    (fp_text reference R_SMALL (at 0 0) (layer F.SilkS))
+    (fp_line (start -0.5 -0.5) (end 0.5 -0.5) (layer F.CrtYd) (width 0.05))
+    (fp_line (start 0.5 -0.5) (end 0.5 0.5) (layer F.CrtYd) (width 0.05))
+    (fp_line (start 0.5 0.5) (end -0.5 0.5) (layer F.CrtYd) (width 0.05))
+    (fp_line (start -0.5 0.5) (end -0.5 -0.5) (layer F.CrtYd) (width 0.05))
+    (pad 1 smd rect (at -0.3 0) (size 0.4 0.4) (net 1 "N1"))
+  )
+  (module Big:QFN_32 (layer TOP_L1.Sig) (at 30 30 0)
+    (fp_text reference U_BIG (at 0 0) (layer F.SilkS))
+    (fp_line (start -3 -3) (end -3 3) (layer F.CrtYd) (width 0.05))
+    (fp_line (start 3 -3) (end 3 3) (layer F.CrtYd) (width 0.05))
+    (fp_line (start -3 -3) (end 3 -3) (layer F.CrtYd) (width 0.05))
+    (fp_line (start -3 3) (end 3 3) (layer F.CrtYd) (width 0.05))
+    (pad 1 smd rect (at -2.5 0) (size 0.5 0.5) (net 1 "N1"))
+    (pad 2 smd rect (at 2.5 0) (size 0.5 0.5) (net 1 "N1"))
+  )
+  (gr_rect (start 0 0) (end 100 100) (layer "Edge.Cuts") (width 0.05))
+)
+"#;
+        let bo = parse_pcb_to_output(PCB_CUSTOM, "custom.kicad_pcb", None, None).unwrap();
+        let d = board_output_to_pcb_design(bo);
+        assert_eq!(d.components.len(), 2);
+        // R_SMALL (idx 0) is on layer 31 (BOT_L12.Sig) -> bottom_layer = true
+        assert!(d.placement.positions[0].unwrap().bottom_layer);
+        // U_BIG (idx 1) is on layer 0 (TOP_L1.Sig) -> bottom_layer = false
+        assert!(!d.placement.positions[1].unwrap().bottom_layer);
+        // U_BIG (6x6 = 36 mm^2) MUST be placed before R_SMALL (1x1 = 1 mm^2)
+        // despite unordered fp_line courtyard segments.
+        assert_eq!(d.placement.placement_order, vec![1, 0]);
     }
 }

@@ -306,9 +306,10 @@ def build_graph_edges(design: dict[str, Any]) -> dict[str, torch.Tensor]:
 
 
 def _rotate_2d(x: float, y: float, rot_deg: float) -> tuple[float, float]:
+    """Rotate (x, y) by `rot_deg` in KiCad's PCB convention (+x right, +y down, CCW)."""
     if rot_deg == 0.0:
         return x, y
-    rad = math.radians(rot_deg)
+    rad = math.radians(-rot_deg)
     c = math.cos(rad)
     s = math.sin(rad)
     return x * c - y * s, x * s + y * c

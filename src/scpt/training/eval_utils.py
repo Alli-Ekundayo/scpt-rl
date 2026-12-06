@@ -105,12 +105,14 @@ def evaluate_episode(
     edge_index: dict[str, torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     """Run one full episode under greedy or stochastic rollout and return full metrics."""
+    # Greedy evaluation defaults to fp32 when precision="auto" to avoid bf16 logit ties.
+    eff_precision = "fp32" if (not stochastic and str(precision).strip().lower() == "auto") else precision
     obs, _ = env.reset()
     edges = edge_index
     if edges is None and hasattr(env, "current_design"):
         edges = build_graph_edges(env.current_design())
 
-    prepared = prepare_eval_obs(env, obs, encoder, d, pair_dim, edge_index=edges, precision=precision)
+    prepared = prepare_eval_obs(env, obs, encoder, d, pair_dim, edge_index=edges, precision=eff_precision)
     done = False
     total_reward = 0.0
     total_costs: dict[str, float] = {}
@@ -118,9 +120,9 @@ def evaluate_episode(
     info: dict[str, Any] = {}
 
     while not done:
-        action = select_action(policy, prepared, stochastic=stochastic, precision=precision)
+        action = select_action(policy, prepared, stochastic=stochastic, precision=eff_precision)
         obs, reward, terminated, truncated, info = env.step(action)
-        prepared = prepare_eval_obs(env, obs, encoder, d, pair_dim, edge_index=edges, precision=precision)
+        prepared = prepare_eval_obs(env, obs, encoder, d, pair_dim, edge_index=edges, precision=eff_precision)
         done = terminated or truncated
         total_reward += float(reward)
         steps += 1
@@ -140,10 +142,13 @@ def evaluate_episode(
         "terminated_normally": not bool(info.get("infeasible", ep_metrics.get("infeasible", False))),
         "stochastic": stochastic,
         "final_hpwl_mm": ep_metrics.get("final_hpwl_mm"),
+        "partial_hpwl_mm": ep_metrics.get("partial_hpwl_mm"),
         "expert_hpwl_mm": ep_metrics.get("expert_hpwl_mm"),
         "hpwl_ratio": ep_metrics.get("hpwl_ratio"),
         "final_overlap_mm2": ep_metrics.get("final_overlap_mm2"),
         "expert_overlap_mm2": ep_metrics.get("expert_overlap_mm2"),
+        "final_pad_overlap_mm2": ep_metrics.get("final_pad_overlap_mm2"),
+        "expert_pad_overlap_mm2": ep_metrics.get("expert_pad_overlap_mm2"),
         "final_clearance_mm2": ep_metrics.get("final_clearance_mm2"),
         "board_area_mm2": ep_metrics.get("board_area_mm2"),
         "placed_count": ep_metrics.get("placed_count", steps),
@@ -163,6 +168,7 @@ def evaluate_random_baseline(
     hpwls: list[float] = []
     ratios: list[float] = []
     overlaps: list[float] = []
+    pad_overlaps: list[float] = []
     returns: list[float] = []
     infeas = 0
 
@@ -184,14 +190,17 @@ def evaluate_random_baseline(
             if hasattr(env, "_compute_episode_metrics")
             else {}
         )
+        ep_infeas = bool(em.get("infeasible", False))
         returns.append(ep_ret)
-        if em.get("final_hpwl_mm") is not None:
+        if not ep_infeas and em.get("final_hpwl_mm") is not None:
             hpwls.append(float(em["final_hpwl_mm"]))
-        if em.get("hpwl_ratio") is not None:
+        if not ep_infeas and em.get("hpwl_ratio") is not None:
             ratios.append(float(em["hpwl_ratio"]))
         if em.get("final_overlap_mm2") is not None:
             overlaps.append(float(em["final_overlap_mm2"]))
-        if em.get("infeasible", False):
+        if em.get("final_pad_overlap_mm2") is not None:
+            pad_overlaps.append(float(em["final_pad_overlap_mm2"]))
+        if ep_infeas:
             infeas += 1
 
     n_ep = max(len(returns), 1)
@@ -201,6 +210,7 @@ def evaluate_random_baseline(
         "mean_hpwl_mm": (sum(hpwls) / len(hpwls)) if hpwls else None,
         "mean_hpwl_ratio": (sum(ratios) / len(ratios)) if ratios else None,
         "mean_overlap_mm2": (sum(overlaps) / len(overlaps)) if overlaps else None,
+        "mean_pad_overlap_mm2": (sum(pad_overlaps) / len(pad_overlaps)) if pad_overlaps else None,
         "infeasible_rate": infeas / n_ep,
     }
 
@@ -243,6 +253,7 @@ def evaluate_policy_on_boards(
     ratios_for_gmean: list[float] = []
     eff_ratios: list[float] = []
     overlaps: list[float] = []
+    pad_overlaps: list[float] = []
     excess_overlap_fracs: list[float] = []
     returns: list[float] = []
     infeasible_flags: list[float] = []
@@ -259,16 +270,21 @@ def evaluate_policy_on_boards(
                 for _ in range(max(1, int(n_episodes)))
             ]
             mean_ret = sum(e["reward"] for e in ep_runs) / len(ep_runs)
-            hpwls = [e["final_hpwl_mm"] for e in ep_runs if e["final_hpwl_mm"] is not None]
-            ratios = [e["hpwl_ratio"] for e in ep_runs if e["hpwl_ratio"] is not None]
+            # Only report HPWL / HPWL-ratio from COMPLETE (feasible) layouts.
+            feasible_runs = [e for e in ep_runs if not e["infeasible"]]
+            hpwls = [e["final_hpwl_mm"] for e in feasible_runs if e["final_hpwl_mm"] is not None]
+            ratios = [e["hpwl_ratio"] for e in feasible_runs if e["hpwl_ratio"] is not None]
             ovs = [e["final_overlap_mm2"] for e in ep_runs if e["final_overlap_mm2"] is not None]
+            pad_ovs = [e["final_pad_overlap_mm2"] for e in ep_runs if e.get("final_pad_overlap_mm2") is not None]
             inf_rate = sum(1.0 for e in ep_runs if e["infeasible"]) / len(ep_runs)
 
             mean_hpwl = (sum(hpwls) / len(hpwls)) if hpwls else None
             mean_ratio = (sum(ratios) / len(ratios)) if ratios else None
             mean_ov = (sum(ovs) / len(ovs)) if ovs else None
+            mean_pad_ov = (sum(pad_ovs) / len(pad_ovs)) if pad_ovs else None
             exp_hpwl = ep_runs[0].get("expert_hpwl_mm")
             exp_ov = ep_runs[0].get("expert_overlap_mm2") or 0.0
+            exp_pad_ov = ep_runs[0].get("expert_pad_overlap_mm2") or 0.0
             board_area = ep_runs[0].get("board_area_mm2") or 1.0
 
             returns.append(mean_ret)
@@ -276,11 +292,13 @@ def evaluate_policy_on_boards(
             if mean_ov is not None:
                 overlaps.append(mean_ov)
                 excess_overlap_fracs.append(max(0.0, mean_ov - exp_ov) / max(board_area, 1.0))
+            if mean_pad_ov is not None:
+                pad_overlaps.append(mean_pad_ov)
             if mean_ratio is not None and inf_rate == 0.0:
                 ratios_for_gmean.append(mean_ratio)
                 eff_ratios.append(mean_ratio)
             elif mean_ratio is not None:
-                # Blend with infeasible penalty ratio for partial deadlocks.
+                # Blend feasible runs with infeasible penalty ratio for partial deadlocks.
                 eff_ratios.append((1.0 - inf_rate) * mean_ratio + inf_rate * 5.0)
             else:
                 eff_ratios.append(5.0 if inf_rate > 0.0 else 1.0)
@@ -294,6 +312,8 @@ def evaluate_policy_on_boards(
                 "hpwl_ratio": mean_ratio,
                 "final_overlap_mm2": mean_ov,
                 "expert_overlap_mm2": exp_ov,
+                "final_pad_overlap_mm2": mean_pad_ov,
+                "expert_pad_overlap_mm2": exp_pad_ov,
                 "infeasible_rate": inf_rate,
                 "placed_fraction": sum(e["placed_fraction"] for e in ep_runs) / len(ep_runs),
             })
@@ -321,6 +341,7 @@ def evaluate_policy_on_boards(
         "mean_return": (sum(returns) / len(returns)) if returns else None,
         "hpwl_ratio_gmean": gmean_ratio,
         "mean_overlap_mm2": (sum(overlaps) / len(overlaps)) if overlaps else None,
+        "mean_pad_overlap_mm2": (sum(pad_overlaps) / len(pad_overlaps)) if pad_overlaps else None,
         "mean_excess_overlap_frac": mean_excess_ov,
         "infeasible_rate": mean_infeas,
         "selection_score": selection_score,

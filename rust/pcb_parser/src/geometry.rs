@@ -13,9 +13,10 @@ use crate::ir::{PadRef, PcbDesign, PartitionSpec, Placement, Vec2};
 // Coordinate helpers
 // ---------------------------------------------------------------------------
 
-/// Rotate `(x, y)` by `rotation_deg` around the origin.
+/// Rotate `(x, y)` by `rotation_deg` around the origin in KiCad's PCB convention
+/// (+x right, +y down, positive rotation is counter-clockwise on screen).
 fn rotate(v: Vec2, rotation_deg: f64) -> Vec2 {
-    let rad = rotation_deg.to_radians();
+    let rad = (-rotation_deg).to_radians();
     let c = rad.cos();
     let s = rad.sin();
     Vec2(v.0 * c - v.1 * s, v.0 * s + v.1 * c)
@@ -85,16 +86,64 @@ fn hpwl_of_net(d: &PcbDesign, pads: &[PadRef]) -> f64 {
     (max_x - min_x) + (max_y - min_y)
 }
 
+/// Partial HPWL of a net over all currently placed pads (excluding `exclude_comp`
+/// if `Some`). Returns 0.0 if fewer than 2 qualifying pads are placed.
+fn partial_hpwl_of_net(d: &PcbDesign, pads: &[PadRef], exclude_comp: Option<usize>) -> f64 {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut count = 0usize;
+    for pr in pads {
+        if exclude_comp == Some(pr.0) {
+            continue;
+        }
+        let Some(w) = pad_world_pos(d, *pr) else {
+            continue;
+        };
+        if w.0 < min_x { min_x = w.0; }
+        if w.0 > max_x { max_x = w.0; }
+        if w.1 < min_y { min_y = w.1; }
+        if w.1 > max_y { max_y = w.1; }
+        count += 1;
+    }
+    if count < 2 {
+        0.0
+    } else {
+        (max_x - min_x) + (max_y - min_y)
+    }
+}
+
+/// Exact telescoping partial-HPWL increment caused by placing `active_comp_idx`:
+///   sum_{net touching active_comp_idx} (partial_hpwl(after) - partial_hpwl(before))
+///
+/// Keyed by integer `active_comp_idx` (immune to duplicate `ref_des` strings).
+/// Summing this across all steps of an episode telescopes identically to
+/// `hpwl(final_design)` while delivering immediate dense wirelength feedback as
+/// soon as >=2 pads on a multi-pin net are placed.
+pub fn hpwl_partial_delta(d: &PcbDesign, active_comp_idx: usize) -> f64 {
+    if active_comp_idx >= d.components.len() {
+        return 0.0;
+    }
+    let mut delta = 0.0;
+    for net in &d.nets {
+        if !net.pads.iter().any(|pr| pr.0 == active_comp_idx) {
+            continue;
+        }
+        let after = partial_hpwl_of_net(d, &net.pads, None);
+        let before = partial_hpwl_of_net(d, &net.pads, Some(active_comp_idx));
+        delta += (after - before).max(0.0);
+    }
+    delta
+}
+
 // ---------------------------------------------------------------------------
 // Clearance cost
 // ---------------------------------------------------------------------------
 
-/// Sum of pairwise courtyard overlaps after `min_spacing` expansion.
+/// Sum of same-side pairwise courtyard overlaps after `min_spacing` expansion.
 ///
-/// v1 uses axis-aligned bounding box overlap as a proxy — fast (O(P²) in
-/// placed count P, with tiny constants) and good enough for placement RL
-/// where the mask already filters hard violations. A future pass can upgrade
-/// to polygon-polygon SAT via the `geo` crate if needed.
+/// Opposite-side components (`pa.bottom_layer != pb.bottom_layer`) do not collide.
 pub fn clearance_cost(d: &PcbDesign, min_spacing: f64) -> f64 {
     let placed: Vec<(usize, &Placement)> = d
         .placement
@@ -108,6 +157,9 @@ pub fn clearance_cost(d: &PcbDesign, min_spacing: f64) -> f64 {
         let (ca, pa) = placed[idx_a];
         let bb_a = courtyard_aabb(d, ca, pa, min_spacing);
         for &(cb, pb) in &placed[(idx_a + 1)..] {
+            if pa.bottom_layer != pb.bottom_layer {
+                continue;
+            }
             let bb_b = courtyard_aabb(d, cb, pb, min_spacing);
             if let Some(overlap) = aabb_overlap_area(&bb_a, &bb_b) {
                 cost += overlap;
@@ -115,6 +167,68 @@ pub fn clearance_cost(d: &PcbDesign, min_spacing: f64) -> f64 {
         }
     }
     cost
+}
+
+/// Sum of same-side pairwise pad-hull AABB overlaps after `min_spacing` expansion.
+///
+/// Matches the physical copper/body collision envelope used by the hard action
+/// mask in `pcb_env.py`: rotated pad centers expanded by each pad's isotropic
+/// inscribed half-extent (`clamp(min(w, h) / 2, 0.15, 0.40)` or `0.20 mm` default),
+/// falling back to courtyard AABB when a component has no pads.
+pub fn pad_overlap_cost(d: &PcbDesign, min_spacing: f64) -> f64 {
+    let placed: Vec<(usize, &Placement)> = d
+        .placement
+        .positions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| p.as_ref().map(|pl| (i, pl)))
+        .collect();
+    let mut cost = 0.0;
+    for idx_a in 0..placed.len() {
+        let (ca, pa) = placed[idx_a];
+        let bb_a = pad_hull_aabb(d, ca, pa, min_spacing);
+        for &(cb, pb) in &placed[(idx_a + 1)..] {
+            if pa.bottom_layer != pb.bottom_layer {
+                continue;
+            }
+            let bb_b = pad_hull_aabb(d, cb, pb, min_spacing);
+            if let Some(overlap) = aabb_overlap_area(&bb_a, &bb_b) {
+                cost += overlap;
+            }
+        }
+    }
+    cost
+}
+
+fn pad_hull_aabb(
+    d: &PcbDesign,
+    comp_idx: usize,
+    placement: &Placement,
+    min_spacing: f64,
+) -> (f64, f64, f64, f64) {
+    let fp = &d.components[comp_idx].footprint;
+    if !fp.pads.is_empty() {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for pad in &fp.pads {
+            let w = rotate(pad.local_pos, placement.rotation_deg);
+            let wx = w.0 + placement.position.0;
+            let wy = w.1 + placement.position.1;
+            let r = match pad.size {
+                Some(sz) if sz.0 > 0.0 && sz.1 > 0.0 => (sz.0.min(sz.1) * 0.5).clamp(0.15, 0.40),
+                _ => 0.20,
+            };
+            if wx - r < min_x { min_x = wx - r; }
+            if wx + r > max_x { max_x = wx + r; }
+            if wy - r < min_y { min_y = wy - r; }
+            if wy + r > max_y { max_y = wy + r; }
+        }
+        let half = min_spacing / 2.0;
+        return (min_x - half, min_y - half, max_x + half, max_y + half);
+    }
+    courtyard_aabb(d, comp_idx, placement, min_spacing)
 }
 
 /// Axis-aligned bounding box of a placed component's courtyard after
@@ -427,12 +541,12 @@ mod tests {
                     footprint: Footprint {
                         pads: vec![
                             Pad { net_name: "N1".into(), shape: PadShape::Rect,
-                                  local_pos: Vec2(-1.0, 0.0), drill: None,
+                                  local_pos: Vec2(-1.0, 0.0), size: None, drill: None,
                                   layers: LayerSet::all_copper(),
                                   electrical_proxy: PinElectricalProxy::Passive,
                                   electrical_proxy_confidence: 1.0 },
                             Pad { net_name: "N2".into(), shape: PadShape::Rect,
-                                  local_pos: Vec2(1.0, 0.0), drill: None,
+                                  local_pos: Vec2(1.0, 0.0), size: None, drill: None,
                                   layers: LayerSet::all_copper(),
                                   electrical_proxy: PinElectricalProxy::Passive,
                                   electrical_proxy_confidence: 1.0 },
@@ -442,18 +556,19 @@ mod tests {
                     },
                     value: "10k".into(),
                     netclass_hint: None,
+                    footprint_name: None,
                 },
                 Component {
                     ref_des: "C1".into(),
                     footprint: Footprint {
                         pads: vec![
                             Pad { net_name: "N1".into(), shape: PadShape::Rect,
-                                  local_pos: Vec2(-0.5, 0.0), drill: None,
+                                  local_pos: Vec2(-0.5, 0.0), size: None, drill: None,
                                   layers: LayerSet::all_copper(),
                                   electrical_proxy: PinElectricalProxy::Passive,
                                   electrical_proxy_confidence: 1.0 },
                             Pad { net_name: "GND".into(), shape: PadShape::Rect,
-                                  local_pos: Vec2(0.5, 0.0), drill: None,
+                                  local_pos: Vec2(0.5, 0.0), size: None, drill: None,
                                   layers: LayerSet::all_copper(),
                                   electrical_proxy: PinElectricalProxy::Passive,
                                   electrical_proxy_confidence: 1.0 },
@@ -463,6 +578,7 @@ mod tests {
                     },
                     value: "100nF".into(),
                     netclass_hint: None,
+                    footprint_name: None,
                 },
             ],
             nets: vec![
@@ -633,5 +749,62 @@ mod tests {
     fn test_symmetry_score_empty_pairs_is_one() {
         let d = design_with_two_placed_components();
         assert_eq!(symmetry_score(&d, &[]), 1.0);
+    }
+
+    #[test]
+    fn test_clearance_and_pad_overlap_respect_bottom_layer() {
+        let mut d = design_with_two_placed_components();
+        // Put C1 at the exact same position as R1, but on the bottom layer:
+        // opposite-side components must NOT collide.
+        d.placement.positions[1] = Some(Placement {
+            component_idx: 1,
+            position: Vec2(10.0, 10.0),
+            rotation_deg: 0.0,
+            bottom_layer: true,
+        });
+        assert_eq!(clearance_cost(&d, 0.2), 0.0);
+        assert_eq!(pad_overlap_cost(&d, 0.0), 0.0);
+
+        // Move C1 back to top layer at same position -> both must be positive.
+        d.placement.positions[1] = Some(Placement {
+            component_idx: 1,
+            position: Vec2(10.0, 10.0),
+            rotation_deg: 0.0,
+            bottom_layer: false,
+        });
+        assert!(clearance_cost(&d, 0.0) > 0.0);
+        assert!(pad_overlap_cost(&d, 0.0) > 0.0);
+    }
+
+    #[test]
+    fn test_hpwl_partial_delta_telescopes_on_three_pin_net() {
+        let mut d = design_with_two_placed_components();
+        // Add a 3rd component C2 on net N1 so N1 is a 3-component net.
+        let mut c2 = d.components[1].clone();
+        c2.ref_des = "C2".into();
+        d.components.push(c2);
+        d.nets[0].pads.push(PadRef(2, 0));
+        let final_positions = vec![
+            Some(Placement { component_idx: 0, position: Vec2(10.0, 10.0), rotation_deg: 0.0, bottom_layer: false }),
+            Some(Placement { component_idx: 1, position: Vec2(15.0, 10.0), rotation_deg: 0.0, bottom_layer: false }),
+            Some(Placement { component_idx: 2, position: Vec2(20.0, 14.0), rotation_deg: 0.0, bottom_layer: false }),
+        ];
+
+        // Replay progressively and sum partial deltas.
+        d.placement.positions = vec![None, None, None];
+        let mut total_delta = 0.0;
+        let mut step_deltas = Vec::new();
+        for idx in 0..3 {
+            d.placement.positions[idx] = final_positions[idx];
+            let delta = hpwl_partial_delta(&d, idx);
+            step_deltas.push(delta);
+            total_delta += delta;
+        }
+        // Step 0: only 1 pad placed -> 0. Step 1: 2nd pad placed -> immediate signal > 0!
+        assert_eq!(step_deltas[0], 0.0);
+        assert!(step_deltas[1] > 0.0, "expected dense partial HPWL at step 1, got {}", step_deltas[1]);
+        assert!(step_deltas[2] > 0.0);
+        let full = hpwl(&d);
+        assert!((total_delta - full).abs() < 1e-9, "sum={total_delta} != full={full}");
     }
 }

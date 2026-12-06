@@ -216,17 +216,22 @@ def plot_episode_return_curve(records: list[dict], out_dir: Path) -> Path | None
 
 
 def plot_episode_quality_curves(records: list[dict], out_dir: Path) -> Path | None:
-    """Plot completed-episode HPWL/expert ratio and true overlap (mm²) per board."""
+    """Plot completed-episode HPWL/expert ratio (feasible episodes only) and overlap per board."""
     _apply_style()
     ratio_by_board: dict[str, tuple[list[int], list[float]]] = {}
+    infeas_by_board: dict[str, list[int]] = {}
     ov_by_board: dict[str, tuple[list[int], list[float]]] = {}
     for rec in records:
         if "iter" not in rec:
             continue
         it = int(rec["iter"])
         board = str(rec.get("board") or "all")
+        infeas_rate = rec.get("ppo/episode_infeasible_rate")
+        is_all_infeas = infeas_rate is not None and float(infeas_rate) >= 1.0 - 1e-9
         hr = rec.get("ppo/episode_hpwl_ratio_mean")
-        if hr is not None:
+        if is_all_infeas:
+            infeas_by_board.setdefault(board, []).append(it)
+        elif hr is not None:
             xs, ys = ratio_by_board.setdefault(board, ([], []))
             xs.append(it)
             ys.append(float(hr))
@@ -236,22 +241,37 @@ def plot_episode_quality_curves(records: list[dict], out_dir: Path) -> Path | No
             xs.append(it)
             ys.append(float(ov))
 
-    if not ratio_by_board and not ov_by_board:
+    if not ratio_by_board and not ov_by_board and not infeas_by_board:
         return None
 
     fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(13, 4.5))
-    for i, board in enumerate(sorted(ratio_by_board)):
-        xs, ys = ratio_by_board[board]
+    all_boards = sorted(set(ratio_by_board) | set(infeas_by_board))
+    for i, board in enumerate(all_boards):
         color = _PALETTE[i % len(_PALETTE)]
-        ax_l.plot(xs, ys, color=color, alpha=0.35, linewidth=1.0)
-        if len(ys) >= 2:
-            _add_ema_line(ax_l, xs, ys, color=color, alpha_ema=0.15, label=board)
-        else:
-            ax_l.scatter(xs, ys, color=color, label=board)
+        if board in ratio_by_board:
+            xs, ys = ratio_by_board[board]
+            ax_l.plot(xs, ys, color=color, alpha=0.35, linewidth=1.0)
+            if len(ys) >= 2:
+                _add_ema_line(ax_l, xs, ys, color=color, alpha_ema=0.15, label=board)
+            else:
+                ax_l.scatter(xs, ys, color=color, label=board)
+        if board in infeas_by_board:
+            inf_xs = infeas_by_board[board]
+            # Flag 100%-infeasible iterations explicitly rather than plotting partial HPWL.
+            label = f"{board} [INFEASIBLE]" if board not in ratio_by_board else None
+            ax_l.scatter(
+                inf_xs,
+                [0.0] * len(inf_xs),
+                color=color,
+                marker="x",
+                s=36,
+                zorder=4,
+                label=label,
+            )
     ax_l.axhline(1.0, color="#f78166", linestyle="--", linewidth=1.0, label="Expert (=1.0)")
     ax_l.set_xlabel("Outer Iteration")
-    ax_l.set_ylabel("Final HPWL / Expert HPWL")
-    ax_l.set_title("Completed-Episode Wirelength (by Board)")
+    ax_l.set_ylabel("Final HPWL / Expert HPWL (complete layouts)")
+    ax_l.set_title("Completed-Episode Wirelength (Feasible Only, by Board)")
     ax_l.legend(fontsize=8, ncol=2)
     ax_l.grid(True, alpha=0.4)
 

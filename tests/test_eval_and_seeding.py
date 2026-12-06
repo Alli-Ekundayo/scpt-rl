@@ -57,12 +57,13 @@ def test_evaluate_policy_on_boards_and_random_baseline():
     )
     assert summary["n_boards"] == 1
     assert summary["infeasible_rate"] == 0.0
-    assert summary["mean_overlap_mm2"] == 0.0
+    assert summary["mean_pad_overlap_mm2"] < 1e-9
+    assert summary["mean_overlap_mm2"] >= 0.0
     assert summary["selection_score"] < 5.0
     b0 = summary["per_board"][0]
     assert b0["final_hpwl_mm"] >= 0.0
-    assert b0["final_overlap_mm2"] == 0.0
+    assert b0["final_pad_overlap_mm2"] < 1e-9
 
     rand = evaluate_random_baseline(env, n_episodes=2, seed=42)
     assert rand["n_episodes"] == 2
-    assert rand["mean_overlap_mm2"] == 0.0
+    assert rand["mean_pad_overlap_mm2"] < 1e-9

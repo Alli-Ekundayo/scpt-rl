@@ -7,12 +7,16 @@ from pcb_parser import (
     load_kicad_pcb,
     hpwl,
     hpwl_incremental,
+    hpwl_partial_delta,
     clearance_cost,
+    pad_overlap_cost,
 )
 
 __all__ = [
     "load_kicad_pcb",
     "hpwl",
     "hpwl_incremental",
+    "hpwl_partial_delta",
     "clearance_cost",
+    "pad_overlap_cost",
 ]

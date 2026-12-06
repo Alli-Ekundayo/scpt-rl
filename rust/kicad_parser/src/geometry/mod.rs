@@ -16,9 +16,10 @@ const ARC_INTERPOLATION_STEPS: usize = 24;
 /// Tolerance for matching segment endpoints during outline chaining (mm).
 const CHAIN_SNAP_TOLERANCE: f64 = 0.05;
 
-/// Rotates a point around origin (0,0) by `rotation_deg` degrees.
+/// Rotates a point around origin (0,0) by `rotation_deg` degrees in KiCad's
+/// PCB coordinate convention (+x right, +y down, positive angles CCW on screen).
 pub fn rotate_point(pt: &Point2D, rotation_deg: f64) -> Point2D {
-    let rad = rotation_deg.to_radians();
+    let rad = (-rotation_deg).to_radians();
     let cos_r = rad.cos();
     let sin_r = rad.sin();
     Point2D {
@@ -442,10 +443,11 @@ mod tests {
 
     #[test]
     fn test_rotate_point_90() {
+        // KiCad y-down CCW convention: +90 deg rotates (1, 0) up to (0, -1).
         let pt = Point2D { x: 1.0, y: 0.0 };
         let rotated = rotate_point(&pt, 90.0);
         assert!((rotated.x - 0.0).abs() < 1e-9);
-        assert!((rotated.y - 1.0).abs() < 1e-9);
+        assert!((rotated.y - (-1.0)).abs() < 1e-9);
     }
 
     #[test]

@@ -270,8 +270,16 @@ class SCPTPolicy(nn.Module):
             H_c = self.query_proj(q_in)
             for layer in self.attn_layers:
                 H_c = layer(H_c, K_in, V_in, kv_mask=attn_kv_mask, attn_bias=bias)
-            l_c = self.logit_head(H_c)  # (B, Lc, R)
-            return l_c.masked_fill(m_in < 0.5, float("-inf"))
+            # Compute final action logits strictly in fp32 (outside any bf16/fp16
+            # autocast) so 7-bit bf16 mantissa truncation never creates spurious
+            # exact logit ties on large grids.
+            with torch.amp.autocast(device_type=H_c.device.type, enabled=False):
+                l_c = F.linear(
+                    H_c.float(),
+                    self.logit_head.weight.float(),
+                    self.logit_head.bias.float() if self.logit_head.bias is not None else None,
+                )  # (B, Lc, R) float32
+                return l_c.masked_fill(m_in < 0.5, float("-inf"))
 
         R = self.n_rotations
         if action_mask.shape[1] != R * L:

@@ -131,6 +131,8 @@ pub struct Pad {
     pub net_name: String,
     pub shape: PadShape,
     pub local_pos: Vec2,
+    #[serde(default)]
+    pub size: Option<Vec2>,
     pub drill: Option<f64>,
     pub layers: LayerSet,
     pub electrical_proxy: PinElectricalProxy,
@@ -156,6 +158,8 @@ pub struct Component {
     pub footprint: Footprint,
     pub value: String,
     pub netclass_hint: Option<String>,
+    #[serde(default)]
+    pub footprint_name: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -293,12 +297,12 @@ mod tests {
                     footprint: Footprint {
                         pads: vec![
                             Pad { net_name: "N1".into(), shape: PadShape::Circle,
-                                  local_pos: Vec2(-0.5, 0.0), drill: None,
+                                  local_pos: Vec2(-0.5, 0.0), size: None, drill: None,
                                   layers: LayerSet::all_copper(),
                                   electrical_proxy: PinElectricalProxy::Passive,
                                   electrical_proxy_confidence: 1.0 },
                             Pad { net_name: "N1".into(), shape: PadShape::Circle,
-                                  local_pos: Vec2(0.5, 0.0), drill: None,
+                                  local_pos: Vec2(0.5, 0.0), size: None, drill: None,
                                   layers: LayerSet::all_copper(),
                                   electrical_proxy: PinElectricalProxy::Passive,
                                   electrical_proxy_confidence: 1.0 },
@@ -309,18 +313,19 @@ mod tests {
                     },
                     value: "10k".into(),
                     netclass_hint: None,
+                    footprint_name: None,
                 },
                 Component {
                     ref_des: "C1".into(),
                     footprint: Footprint {
                         pads: vec![
                             Pad { net_name: "N1".into(), shape: PadShape::Rect,
-                                  local_pos: Vec2(-0.3, 0.0), drill: None,
+                                  local_pos: Vec2(-0.3, 0.0), size: None, drill: None,
                                   layers: LayerSet::all_copper(),
                                   electrical_proxy: PinElectricalProxy::Passive,
                                   electrical_proxy_confidence: 1.0 },
                             Pad { net_name: "GND".into(), shape: PadShape::Rect,
-                                  local_pos: Vec2(0.3, 0.0), drill: None,
+                                  local_pos: Vec2(0.3, 0.0), size: None, drill: None,
                                   layers: LayerSet::all_copper(),
                                   electrical_proxy: PinElectricalProxy::Passive,
                                   electrical_proxy_confidence: 1.0 },
@@ -331,6 +336,7 @@ mod tests {
                     },
                     value: "100nF".into(),
                     netclass_hint: None,
+                    footprint_name: None,
                 },
             ],
             nets: vec![

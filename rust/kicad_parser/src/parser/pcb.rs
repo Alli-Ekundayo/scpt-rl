@@ -8,6 +8,7 @@ pub struct RawPcbData {
     pub version: Option<String>,
     pub generator: Option<String>,
     pub thickness_mm: f64,
+    pub layers: HashMap<u32, String>,
     pub nets: HashMap<u32, String>,
     pub footprints: Vec<RawFootprint>,
     pub edge_cuts_segments: Vec<EdgeCutSegment>,
@@ -63,11 +64,31 @@ pub fn parse_pcb(content: &str) -> Result<RawPcbData> {
     let mut version = None;
     let mut generator = None;
     let mut thickness_mm = 1.6;
+    let mut layers = HashMap::new();
     let mut nets = HashMap::new();
     let mut footprints = Vec::new();
     let mut edge_cuts_segments = Vec::new();
     let mut keepout_zones = Vec::new();
     let mut holes = Vec::new();
+
+    if let Some(layers_node) = root.get_child_by_name("layers") {
+        for layer_entry in layers_node.children() {
+            // Each entry looks like: (0 "F.Cu" signal) or (31 BOT_L12.Sig mixed hide)
+            if let SexprNode::List(items) = layer_entry {
+                if items.len() >= 2 {
+                    if let (SexprNode::Atom(id_atom), SexprNode::Atom(name_atom)) =
+                        (&items[0], &items[1])
+                    {
+                        if let Some(id_f) = id_atom.as_f64() {
+                            if id_f >= 0.0 {
+                                layers.insert(id_f as u32, name_atom.as_str().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     if let Some(v_node) = root.get_child_by_name("version") {
         if let Some(vf) = v_node.get_float_arg(0) {
@@ -226,10 +247,33 @@ pub fn parse_pcb(content: &str) -> Result<RawPcbData> {
         }
     }
 
+    // Disambiguate duplicate ref_des (e.g. 84 x "Gnd-Via" or "G***") so every
+    // footprint has a unique identifier for downstream net/pin lookups.
+    let mut seen_counts: HashMap<String, usize> = HashMap::new();
+    let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for fp in &mut footprints {
+        let base = fp.ref_des.clone();
+        let entry = seen_counts.entry(base.clone()).or_insert(0);
+        *entry += 1;
+        if *entry == 1 && !used_names.contains(&base) {
+            used_names.insert(base);
+        } else {
+            let mut suffix = *entry;
+            let mut candidate = format!("{base}#{suffix}");
+            while used_names.contains(&candidate) {
+                suffix += 1;
+                candidate = format!("{base}#{suffix}");
+            }
+            used_names.insert(candidate.clone());
+            fp.ref_des = candidate;
+        }
+    }
+
     Ok(RawPcbData {
         version,
         generator,
         thickness_mm,
+        layers,
         nets,
         footprints,
         edge_cuts_segments,
@@ -565,5 +609,32 @@ mod tests {
         let input = "(kicad_sch (version 20240101))";
         let result = parse_pcb(input);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_pcb_custom_layers_and_duplicate_ref_des() {
+        let input = r#"
+        (kicad_pcb (version 20240101) (generator pcbnew)
+          (layers
+            (0 TOP_L1.Sig mixed)
+            (31 BOT_L12.Sig mixed hide)
+          )
+          (net 1 "GND")
+          (module Vias:Gnd-Via (layer TOP_L1.Sig) (at 10 10)
+            (fp_text reference Gnd-Via (at 0 0) (layer Eco1.User))
+            (pad 1 thru_hole circle (at 0 0) (size 0.8 0.8) (drill 0.4) (net 1 "GND"))
+          )
+          (module Vias:Gnd-Via (layer BOT_L12.Sig) (at 20 20)
+            (fp_text reference Gnd-Via (at 0 0) (layer Eco1.User))
+            (pad 1 thru_hole circle (at 0 0) (size 0.8 0.8) (drill 0.4) (net 1 "GND"))
+          )
+        )
+        "#;
+        let data = parse_pcb(input).unwrap();
+        assert_eq!(data.layers.get(&0).map(String::as_str), Some("TOP_L1.Sig"));
+        assert_eq!(data.layers.get(&31).map(String::as_str), Some("BOT_L12.Sig"));
+        assert_eq!(data.footprints.len(), 2);
+        assert_eq!(data.footprints[0].ref_des, "Gnd-Via");
+        assert_eq!(data.footprints[1].ref_des, "Gnd-Via#2");
     }
 }

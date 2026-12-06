@@ -156,12 +156,17 @@ def eval_bc_details(
 
         bc_cfg = SimpleNamespace(
             grid_resolution_mm=cfg.env.grid_resolution_mm,
+            max_grid_cells=getattr(cfg.env, "max_grid_cells", None),
             min_spacing_mm=cfg.env.min_spacing_mm,
             n_rotations=n_rotations,
+            mask_geometry=getattr(cfg.env, "mask_geometry", "pad_hull"),
+            filter_non_components=bool(getattr(cfg.env, "filter_non_components", True)),
             d=model_d,
             pair_dim=model_pair_dim,
             epochs=1,
             lr=1e-3,
+            augment_d4=False,
+            spatial_label_sigma_cells=0.0,
             precision=precision,
         )
         dataset = BCDataset(board_paths=board_paths, cfg=bc_cfg)
@@ -232,7 +237,10 @@ def main(argv: list[str] | None = None) -> dict:
         help="Board split from config when --boards is omitted (default: eval = held-out boards)",
     )
     parser.add_argument("--seed", type=int, default=42, help="Random seed for stochastic/random rollouts")
-    parser.add_argument("--precision", default="auto", choices=["auto", "bf16", "fp16", "fp32"])
+    parser.add_argument(
+        "--precision", default="fp32", choices=["auto", "bf16", "fp16", "fp32"],
+        help="Evaluation compute precision (default: fp32 for deterministic greedy argmax)",
+    )
     parser.add_argument("--output", default=None, help="Write JSON results to this path")
     parser.add_argument("--n-episodes", type=int, default=2, help="Stochastic (or single-mode) episodes per board")
     parser.add_argument(
@@ -249,7 +257,8 @@ def main(argv: list[str] | None = None) -> dict:
     args = parser.parse_args(argv)
 
     seed_everything(args.seed)
-    configure_torch_backends(allow_tf32=True)
+    # Disable TF32 when running fp32 eval so matmuls keep full 23-bit mantissa determinism.
+    configure_torch_backends(allow_tf32=(args.precision != "fp32"))
     cfg = _load_cfg(args.config)
     board_paths = _resolve_board_paths(args, cfg)
 
@@ -293,8 +302,13 @@ def main(argv: list[str] | None = None) -> dict:
             from scpt.env.pcb_env import EnvConfig, PcbPlacementEnv
             env_cfg = EnvConfig(
                 grid_resolution_mm=cfg.env.grid_resolution_mm,
+                max_grid_cells=getattr(cfg.env, "max_grid_cells", None),
                 min_spacing_mm=cfg.env.min_spacing_mm,
                 n_rotations=n_rotations,
+                mask_geometry=getattr(cfg.env, "mask_geometry", "pad_hull"),
+                filter_non_components=bool(getattr(cfg.env, "filter_non_components", True)),
+                normalize_hpwl_by_expert=bool(getattr(cfg.env, "normalize_hpwl_by_expert", True)),
+                clearance_excess_over_expert=bool(getattr(cfg.env, "clearance_excess_over_expert", True)),
                 infeasible_penalty=getattr(cfg.env, "infeasible_penalty", 15.0),
                 spread_shaping_weight=getattr(cfg.env, "spread_shaping_weight", 0.1),
             )
@@ -305,7 +319,9 @@ def main(argv: list[str] | None = None) -> dict:
                 board_hpwls: list[float] = []
                 board_ratios: list[float] = []
                 board_overlaps: list[float] = []
+                board_pad_overlaps: list[float] = []
                 board_infeas: list[float] = []
+                board_placed_fracs: list[float] = []
                 board_stoch_rewards: list[float] = []
                 board_stoch_step_rewards: list[float] = []
                 board_stoch_costs: dict[str, list[float]] = {}
@@ -319,29 +335,36 @@ def main(argv: list[str] | None = None) -> dict:
                             )
                             board_ep_rewards.append(ep["reward"])
                             board_ep_step_rewards.append(ep["mean_step_reward"])
-                            if ep["final_hpwl_mm"] is not None:
-                                board_hpwls.append(ep["final_hpwl_mm"])
-                            if ep["hpwl_ratio"] is not None:
-                                board_ratios.append(ep["hpwl_ratio"])
-                                all_hpwl_ratios.append(ep["hpwl_ratio"])
+                            if not ep["infeasible"]:
+                                if ep["final_hpwl_mm"] is not None:
+                                    board_hpwls.append(ep["final_hpwl_mm"])
+                                if ep["hpwl_ratio"] is not None:
+                                    board_ratios.append(ep["hpwl_ratio"])
+                                    all_hpwl_ratios.append(ep["hpwl_ratio"])
                             if ep["final_overlap_mm2"] is not None:
                                 board_overlaps.append(ep["final_overlap_mm2"])
                                 all_overlaps.append(ep["final_overlap_mm2"])
+                            if ep.get("final_pad_overlap_mm2") is not None:
+                                board_pad_overlaps.append(ep["final_pad_overlap_mm2"])
                             inf_v = 1.0 if ep["infeasible"] else 0.0
                             board_infeas.append(inf_v)
                             all_infeasible.append(inf_v)
+                            board_placed_fracs.append(float(ep.get("placed_fraction", 1.0)))
                             for k, v in ep["costs"].items():
                                 board_ep_costs.setdefault(k, []).append(v)
                                 all_costs.setdefault(k, []).append(v)
                             all_rewards.append(ep["reward"])
                             all_step_rewards.append(ep["mean_step_reward"])
-                            hr_s = f"{ep['hpwl_ratio']:.2f}x" if ep["hpwl_ratio"] is not None else "n/a"
+                            hr_s = f"{ep['hpwl_ratio']:.2f}x" if (not ep["infeasible"] and ep["hpwl_ratio"] is not None) else "N/A"
+                            hpwl_s = f"{ep['final_hpwl_mm']:.1f}mm" if (not ep["infeasible"] and ep["final_hpwl_mm"] is not None) else "N/A"
                             ov_s = f"{ep['final_overlap_mm2']:.2f}mm²" if ep["final_overlap_mm2"] is not None else "n/a"
+                            pov_s = f"{ep['final_pad_overlap_mm2']:.2f}mm²" if ep.get("final_pad_overlap_mm2") is not None else "n/a"
                             logger.info(
-                                "  %s [greedy ep%d]: return=%.3f  hpwl=%.1fmm (%s exp)  overlap=%s (exp %.1fmm²)  steps=%d%s",
+                                "  %s [greedy ep%d]: return=%.3f  hpwl=%s (%s exp)  crtyd_ov=%s (exp %.1fmm²)  pad_ov=%s  steps=%d/%d%s",
                                 Path(board_path).name, ep_idx,
-                                ep["reward"], ep["final_hpwl_mm"] or 0.0, hr_s,
-                                ov_s, env.expert_overlap_mm2, ep["steps"],
+                                ep["reward"], hpwl_s, hr_s,
+                                ov_s, env.expert_overlap_mm2, pov_s,
+                                ep["placed_count"], ep["total_components"],
                                 "" if ep["terminated_normally"] else " [INFEASIBLE]",
                             )
                     if run_stoch:
@@ -360,28 +383,34 @@ def main(argv: list[str] | None = None) -> dict:
                             if not run_greedy:
                                 board_ep_rewards.append(ep["reward"])
                                 board_ep_step_rewards.append(ep["mean_step_reward"])
-                                if ep["final_hpwl_mm"] is not None:
-                                    board_hpwls.append(ep["final_hpwl_mm"])
-                                if ep["hpwl_ratio"] is not None:
-                                    board_ratios.append(ep["hpwl_ratio"])
-                                    all_hpwl_ratios.append(ep["hpwl_ratio"])
+                                if not ep["infeasible"]:
+                                    if ep["final_hpwl_mm"] is not None:
+                                        board_hpwls.append(ep["final_hpwl_mm"])
+                                    if ep["hpwl_ratio"] is not None:
+                                        board_ratios.append(ep["hpwl_ratio"])
+                                        all_hpwl_ratios.append(ep["hpwl_ratio"])
                                 if ep["final_overlap_mm2"] is not None:
                                     board_overlaps.append(ep["final_overlap_mm2"])
                                     all_overlaps.append(ep["final_overlap_mm2"])
+                                if ep.get("final_pad_overlap_mm2") is not None:
+                                    board_pad_overlaps.append(ep["final_pad_overlap_mm2"])
                                 inf_v = 1.0 if ep["infeasible"] else 0.0
                                 board_infeas.append(inf_v)
                                 all_infeasible.append(inf_v)
+                                board_placed_fracs.append(float(ep.get("placed_fraction", 1.0)))
                                 for k, v in ep["costs"].items():
                                     board_ep_costs.setdefault(k, []).append(v)
                                     all_costs.setdefault(k, []).append(v)
                                 all_rewards.append(ep["reward"])
                                 all_step_rewards.append(ep["mean_step_reward"])
-                            hr_s = f"{ep['hpwl_ratio']:.2f}x" if ep["hpwl_ratio"] is not None else "n/a"
+                            hr_s = f"{ep['hpwl_ratio']:.2f}x" if (not ep["infeasible"] and ep["hpwl_ratio"] is not None) else "N/A"
+                            hpwl_s = f"{ep['final_hpwl_mm']:.1f}mm" if (not ep["infeasible"] and ep["final_hpwl_mm"] is not None) else "N/A"
                             ov_s = f"{ep['final_overlap_mm2']:.2f}mm²" if ep["final_overlap_mm2"] is not None else "n/a"
                             logger.info(
-                                "  %s [stoch  ep%d]: return=%.3f  hpwl=%.1fmm (%s exp)  overlap=%s  steps=%d%s",
+                                "  %s [stoch  ep%d]: return=%.3f  hpwl=%s (%s exp)  crtyd_ov=%s  steps=%d/%d%s",
                                 Path(board_path).name, ep_idx,
-                                ep["reward"], ep["final_hpwl_mm"] or 0.0, hr_s, ov_s, ep["steps"],
+                                ep["reward"], hpwl_s, hr_s, ov_s,
+                                ep["placed_count"], ep["total_components"],
                                 "" if ep["terminated_normally"] else " [INFEASIBLE]",
                             )
 
@@ -392,10 +421,13 @@ def main(argv: list[str] | None = None) -> dict:
                         "n_episodes": len(board_ep_rewards),
                         "expert_hpwl_mm": env.expert_hpwl_mm,
                         "expert_overlap_mm2": env.expert_overlap_mm2,
+                        "expert_pad_overlap_mm2": env.expert_pad_overlap_mm2,
                         "final_hpwl_mm": (sum(board_hpwls) / len(board_hpwls)) if board_hpwls else None,
                         "hpwl_ratio": (sum(board_ratios) / len(board_ratios)) if board_ratios else None,
                         "final_overlap_mm2": (sum(board_overlaps) / len(board_overlaps)) if board_overlaps else None,
+                        "final_pad_overlap_mm2": (sum(board_pad_overlaps) / len(board_pad_overlaps)) if board_pad_overlaps else None,
                         "infeasible_rate": (sum(board_infeas) / len(board_infeas)) if board_infeas else 0.0,
+                        "placed_fraction": (sum(board_placed_fracs) / len(board_placed_fracs)) if board_placed_fracs else 1.0,
                         "mean_costs": {k: sum(v) / len(v) for k, v in board_ep_costs.items()},
                     }
                     if args.random_episodes > 0:
@@ -518,13 +550,21 @@ def _print_summary(results: dict) -> None:
             if "error" in b:
                 print(f"    {Path(b['board']).name:35s} | ERROR: {b['error']}")
                 continue
-            hr = f"{b['hpwl_ratio']:.2f}x" if b.get("hpwl_ratio") is not None else "n/a"
+            infeas_rate = float(b.get("infeasible_rate") or 0.0)
+            if infeas_rate >= 1.0 or b.get("hpwl_ratio") is None:
+                hpwl_col = "   N/A"
+                hr = "INFEAS"
+            else:
+                hpwl_col = f"{b['final_hpwl_mm']:6.1f}" if b.get("final_hpwl_mm") is not None else "   n/a"
+                hr = f"{b['hpwl_ratio']:.2f}x"
             ov = f"{b['final_overlap_mm2']:.2f}" if b.get("final_overlap_mm2") is not None else "n/a"
+            pov = f"{b['final_pad_overlap_mm2']:.2f}" if b.get("final_pad_overlap_mm2") is not None else "n/a"
             rb = b.get("random_baseline")
             rb_s = f" | rand={rb['mean_hpwl_ratio']:.2f}x" if (rb and rb.get("mean_hpwl_ratio")) else ""
+            inf_s = f" [infeas {100.0 * infeas_rate:.0f}%]" if infeas_rate > 0.0 else ""
             print(
-                f"    {Path(b['board']).name:35s} | HPWL={b.get('final_hpwl_mm') or 0:6.1f}mm ({hr:6s})"
-                f" | ov={ov:>6s}mm² (exp {b.get('expert_overlap_mm2') or 0:4.1f}){rb_s}"
+                f"    {Path(b['board']).name:35s} | HPWL={hpwl_col}mm ({hr:6s})"
+                f" | crtyd={ov:>6s}mm² pad={pov:>5s}mm² (exp {b.get('expert_overlap_mm2') or 0:4.1f}){rb_s}{inf_s}"
             )
     if results["checkpoint_lambdas"]:
         print("  Lambdas (at checkpoint):")

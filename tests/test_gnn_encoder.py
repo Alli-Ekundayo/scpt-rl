@@ -92,9 +92,9 @@ def test_component_and_pad_features_reflect_rotation():
     # cos(90)=0, sin(90)=1
     assert abs(feats["component"][0, 6].item() - 0.0) < 1e-5
     assert abs(feats["component"][0, 7].item() - 1.0) < 1e-5
-    # Pad 0 of R1 had local_pos (-0.5, 0.0); rotated +90 deg -> (0.0, -0.5)
+    # Pad 0 of R1 had local_pos (-0.5, 0.0); rotated +90 deg in KiCad y-down CCW -> (0.0, +0.5)
     assert abs(feats["pad"][0, 0].item() - 0.0) < 1e-5
-    assert abs(feats["pad"][0, 1].item() - (-0.5)) < 1e-5
+    assert abs(feats["pad"][0, 1].item() - 0.5) < 1e-5
 
 
 def test_pad_features_include_local_pos():
@@ -233,15 +233,21 @@ def test_encoder_message_passing_propagates_across_pad_and_net_graph():
     )
 
     # Gradients from z_comp must flow into pad, net, and mp_layers parameters.
+    # Use a non-uniform random projection rather than z1.sum(): the sum of a
+    # LayerNorm output is analytically constant (zero gradient through norm).
     enc.zero_grad()
-    z1.sum().backward()
+    proj = torch.randn_like(z1)
+    (z1 * proj).sum().backward()
     for node_type in ("component", "pad", "net"):
-        has_grad = any(
-            p.grad is not None and p.grad.abs().sum().item() > 0
+        grad_norm = sum(
+            p.grad.abs().sum().item()
             for p in enc.projections[node_type].parameters()
+            if p.grad is not None
         )
-        assert has_grad, f"No gradient reached projections[{node_type}]"
-    assert any(
-        p.grad is not None and p.grad.abs().sum().item() > 0
+        assert grad_norm > 1e-5, f"No meaningful gradient reached projections[{node_type}] (norm={grad_norm})"
+    mp_grad_norm = sum(
+        p.grad.abs().sum().item()
         for p in enc.mp_layers.parameters()
-    ), "No gradient reached mp_layers"
+        if p.grad is not None
+    )
+    assert mp_grad_norm > 1e-5, f"No meaningful gradient reached mp_layers (norm={mp_grad_norm})"

@@ -313,9 +313,14 @@ class PPOEALTrainer:
         # Completed-episode returns and full metrics from the most recent rollout.
         self._episode_returns: list[float] = []
         self._completed_episodes: list[dict[str, Any]] = []
-        # Warmup counter, AMP precision, and optional frozen BC reference policy.
+        # Warmup counter, AMP precision, rollout/KL controls, and optional frozen BC reference policy.
         self.critic_warmup_iters: int = int(getattr(cfg, "critic_warmup_iters", 0))
         self.kl_coef: float = float(getattr(cfg, "kl_coef", 0.0))
+        self.finish_episode: bool = bool(getattr(cfg, "finish_episode", False))
+        max_steps_raw = getattr(cfg, "max_steps_per_iter", None)
+        self.max_steps_per_iter: int | None = int(max_steps_raw) if max_steps_raw is not None else None
+        target_kl_raw = getattr(cfg, "target_kl", None)
+        self.target_kl: float | None = float(target_kl_raw) if target_kl_raw is not None else None
         self.precision: str = str(getattr(cfg, "precision", "fp32"))
         self._amp_dtype = resolve_amp_dtype(self.device, self.precision)
         self.scaler = torch.amp.GradScaler("cuda", enabled=(self._amp_dtype == torch.float16))
@@ -378,30 +383,49 @@ class PPOEALTrainer:
     # ------------------------------------------------------------------
 
     def collect_rollout(self, env, n_steps: int) -> None:
-        """Run the policy for up to n_steps steps, storing to buffer.
+        """Run the policy to collect transitions into the rollout buffer.
 
-        If this env has an episode in progress from a previous call (because
-        the episode is longer than ``n_steps``), it is continued rather than
-        reset.  The rollout boundary is a truncation, not a termination, so
-        GAE bootstraps from V(s_T) as usual.
+        When ``self.finish_episode`` is True (v3 default in default.yaml), starts
+        a clean episode (no stale cross-board carry) and continues stepping until
+        at least ``n_steps`` transitions have been collected AND the active
+        episode terminates (capped at ``max_steps_per_iter``). This ensures large
+        boards like ATMEGA complete full on-policy episodes within a single update
+        instead of spanning multiple iterations interleaved with tiny boards.
+
+        When ``self.finish_episode`` is False (legacy fixed-horizon mode), runs
+        exactly ``n_steps`` steps and carries unfinished episodes in ``_env_carry``.
         """
         self.buffer.clear()
         self._episode_returns = []
         self._completed_episodes = []
-        carry = self._env_carry.pop(id(env), None)
-        if carry is not None:
-            raw_obs = carry["raw_obs"]
-            ep_return = carry["ep_return"]
-            ep_len = carry["ep_len"]
-        else:
+        if self.finish_episode:
+            self._env_carry.pop(id(env), None)
             raw_obs, _ = env.reset()
             ep_return = 0.0
             ep_len = 0
+        else:
+            carry = self._env_carry.pop(id(env), None)
+            if carry is not None:
+                raw_obs = carry["raw_obs"]
+                ep_return = carry["ep_return"]
+                ep_len = carry["ep_len"]
+            else:
+                raw_obs, _ = env.reset()
+                ep_return = 0.0
+                ep_len = 0
         # Re-prepare so cached embeddings come from the current encoder.
         obs = self._prepare_obs(env, raw_obs)
         done = False
-        for _ in range(n_steps):
+        max_steps = (
+            max(n_steps, self.max_steps_per_iter)
+            if (self.finish_episode and self.max_steps_per_iter is not None)
+            else (max(n_steps, 512) if self.finish_episode else n_steps)
+        )
+        steps_collected = 0
+        while steps_collected < max_steps:
             if done:
+                if self.finish_episode and steps_collected >= n_steps:
+                    break
                 raw_obs, _ = env.reset()
                 obs = self._prepare_obs(env, raw_obs)
                 done = False
@@ -436,6 +460,7 @@ class PPOEALTrainer:
                 done=done,
                 ref_log_prob=ref_lp,
             )
+            steps_collected += 1
             if done:
                 self._episode_returns.append(ep_return)
                 ep_record: dict[str, Any] = {
@@ -448,8 +473,10 @@ class PPOEALTrainer:
                 self._completed_episodes.append(ep_record)
             obs = next_obs
             raw_obs = next_raw_obs
+            if not self.finish_episode and steps_collected >= n_steps:
+                break
         self._last_obs = obs
-        if not done:
+        if not done and not self.finish_episode:
             self._env_carry[id(env)] = {
                 "raw_obs": raw_obs,
                 "ep_return": ep_return,
@@ -910,6 +937,8 @@ class PPOEALTrainer:
         total_approx_kl = 0.0
         total_clip_frac = 0.0
         n_minibatches = 0
+        epochs_run = 0
+        early_stopped_kl = False
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -918,6 +947,9 @@ class PPOEALTrainer:
         # PPO epochs (or critic-only warmup epochs)
         # ------------------------------------------------------------------
         for _ in range(self.cfg.epochs):
+            epochs_run += 1
+            epoch_approx_kl = 0.0
+            epoch_mbs = 0
             indices = torch.randperm(T)
             mb = self.cfg.minibatch_size
             for start in range(0, T, mb):
@@ -1166,8 +1198,22 @@ class PPOEALTrainer:
                 total_value_loss += float(total_v_loss.item())
                 total_entropy += float(dist.entropy().mean().item())
                 total_kl_to_bc += kl_val
-                total_approx_kl += float((old_lps - lps).mean().item())
+                # Schulman k3 unbiased non-negative approx-KL estimator: (r - 1) - log(r)
+                mb_approx_kl = float(((ratios - 1.0) - (lps - old_lps)).mean().item())
+                total_approx_kl += mb_approx_kl
+                epoch_approx_kl += mb_approx_kl
+                epoch_mbs += 1
                 total_clip_frac += float(((ratios - 1.0).abs() > self.cfg.clip_eps).float().mean().item())
+
+            if (
+                not is_warmup
+                and self.target_kl is not None
+                and self.target_kl > 0.0
+                and epoch_mbs > 0
+                and (epoch_approx_kl / epoch_mbs) > 1.5 * self.target_kl
+            ):
+                early_stopped_kl = True
+                break
 
         self._update_count += 1
 
@@ -1200,6 +1246,9 @@ class PPOEALTrainer:
             "kl_to_bc": float(total_kl_to_bc / denom),
             "approx_kl": float(total_approx_kl / denom),
             "clip_frac": float(total_clip_frac / denom),
+            "epochs_run": int(epochs_run),
+            "early_stopped_kl": bool(early_stopped_kl),
+            "rollout_steps": int(T),
             "critic_warmup": is_warmup,
             "lambdas": self.dual_updater.lambdas,
             "episode_returns": list(self._episode_returns),
