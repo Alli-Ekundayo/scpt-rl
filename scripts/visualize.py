@@ -215,6 +215,123 @@ def plot_episode_return_curve(records: list[dict], out_dir: Path) -> Path | None
     return out
 
 
+def plot_episode_quality_curves(records: list[dict], out_dir: Path) -> Path | None:
+    """Plot completed-episode HPWL/expert ratio and true overlap (mm²) per board."""
+    _apply_style()
+    ratio_by_board: dict[str, tuple[list[int], list[float]]] = {}
+    ov_by_board: dict[str, tuple[list[int], list[float]]] = {}
+    for rec in records:
+        if "iter" not in rec:
+            continue
+        it = int(rec["iter"])
+        board = str(rec.get("board") or "all")
+        hr = rec.get("ppo/episode_hpwl_ratio_mean")
+        if hr is not None:
+            xs, ys = ratio_by_board.setdefault(board, ([], []))
+            xs.append(it)
+            ys.append(float(hr))
+        ov = rec.get("ppo/episode_overlap_mm2_mean")
+        if ov is not None:
+            xs, ys = ov_by_board.setdefault(board, ([], []))
+            xs.append(it)
+            ys.append(float(ov))
+
+    if not ratio_by_board and not ov_by_board:
+        return None
+
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(13, 4.5))
+    for i, board in enumerate(sorted(ratio_by_board)):
+        xs, ys = ratio_by_board[board]
+        color = _PALETTE[i % len(_PALETTE)]
+        ax_l.plot(xs, ys, color=color, alpha=0.35, linewidth=1.0)
+        if len(ys) >= 2:
+            _add_ema_line(ax_l, xs, ys, color=color, alpha_ema=0.15, label=board)
+        else:
+            ax_l.scatter(xs, ys, color=color, label=board)
+    ax_l.axhline(1.0, color="#f78166", linestyle="--", linewidth=1.0, label="Expert (=1.0)")
+    ax_l.set_xlabel("Outer Iteration")
+    ax_l.set_ylabel("Final HPWL / Expert HPWL")
+    ax_l.set_title("Completed-Episode Wirelength (by Board)")
+    ax_l.legend(fontsize=8, ncol=2)
+    ax_l.grid(True, alpha=0.4)
+
+    for i, board in enumerate(sorted(ov_by_board)):
+        xs, ys = ov_by_board[board]
+        color = _PALETTE[i % len(_PALETTE)]
+        ax_r.plot(xs, ys, color=color, alpha=0.35, linewidth=1.0)
+        if len(ys) >= 2:
+            _add_ema_line(ax_r, xs, ys, color=color, alpha_ema=0.15, label=board)
+        else:
+            ax_r.scatter(xs, ys, color=color, label=board)
+    ax_r.set_xlabel("Outer Iteration")
+    ax_r.set_ylabel("True Overlap (mm²)")
+    ax_r.set_title("Completed-Episode Component Overlap (by Board)")
+    ax_r.legend(fontsize=8, ncol=2)
+    ax_r.grid(True, alpha=0.4)
+
+    fig.suptitle("SCPT-RL — Completed Episode Quality Metrics", y=1.02)
+    fig.tight_layout()
+    out = out_dir / "episode_quality_curves.png"
+    fig.savefig(out, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    logger.info("Saved %s", out)
+    return out
+
+
+def plot_heldout_eval_curves(records: list[dict], out_dir: Path) -> Path | None:
+    """Plot periodic held-out greedy evaluation metrics and best-checkpoint marker."""
+    _apply_style()
+    eval_recs = [r for r in records if r.get("phase") == "eval" and "iter" in r]
+    if not eval_recs:
+        return None
+
+    iters = [int(r["iter"]) for r in eval_recs]
+    gmeans = [r.get("eval/heldout_hpwl_ratio_gmean") for r in eval_recs]
+    scores = [r.get("eval/heldout_score") for r in eval_recs]
+    ovs = [r.get("eval/heldout_overlap_mm2_mean") for r in eval_recs]
+    best_iters = [int(r["iter"]) for r in eval_recs if r.get("eval/is_best")]
+
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(13, 4.5))
+    valid_gm = [(x, y) for x, y in zip(iters, gmeans) if y is not None]
+    if valid_gm:
+        ax_l.plot([p[0] for p in valid_gm], [p[1] for p in valid_gm],
+                  color=_PALETTE[0], marker="o", markersize=4, label="Held-out HPWL/exp (gmean)")
+    valid_sc = [(x, y) for x, y in zip(iters, scores) if y is not None]
+    if valid_sc:
+        ax_l.plot([p[0] for p in valid_sc], [p[1] for p in valid_sc],
+                  color=_PALETTE[4], linestyle="--", marker="s", markersize=3, label="Selection score")
+        if best_iters:
+            last_best = best_iters[-1]
+            best_y = dict(valid_sc).get(last_best)
+            if best_y is not None:
+                ax_l.scatter([last_best], [best_y], color=_PALETTE[1], marker="*", s=140, zorder=5,
+                             label=f"best.pt (iter {last_best})")
+    ax_l.axhline(1.0, color="#f78166", linestyle=":", linewidth=1.0, label="Expert (=1.0)")
+    ax_l.set_xlabel("Outer Iteration")
+    ax_l.set_ylabel("Ratio / Score (lower is better)")
+    ax_l.set_title("Held-Out Greedy Wirelength & Selection Score")
+    ax_l.legend(fontsize=8)
+    ax_l.grid(True, alpha=0.4)
+
+    valid_ov = [(x, y) for x, y in zip(iters, ovs) if y is not None]
+    if valid_ov:
+        ax_r.plot([p[0] for p in valid_ov], [p[1] for p in valid_ov],
+                  color=_PALETTE[2], marker="o", markersize=4, label="Mean overlap (mm²)")
+    ax_r.set_xlabel("Outer Iteration")
+    ax_r.set_ylabel("True Overlap (mm²)")
+    ax_r.set_title("Held-Out Greedy Component Overlap")
+    ax_r.legend(fontsize=8)
+    ax_r.grid(True, alpha=0.4)
+
+    fig.suptitle("SCPT-RL — Held-Out Greedy Evaluation", y=1.02)
+    fig.tight_layout()
+    out = out_dir / "heldout_eval_curves.png"
+    fig.savefig(out, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    logger.info("Saved %s", out)
+    return out
+
+
 def plot_lambda_curve(records: list[dict], out_dir: Path) -> Path | None:
     """Plot Lagrangian multipliers (λ) per constraint over training."""
     _apply_style()
@@ -394,7 +511,7 @@ def plot_critic_and_policy_health(records: list[dict], out_dir: Path) -> Path | 
             ax.plot(xs, ys, color=_PALETTE[0], alpha=0.6, linewidth=1.2, label="Policy entropy (nats)")
             _add_ema_line(ax, xs, ys, color=_PALETTE[1], alpha_ema=0.1, label="EMA (α=0.1)")
             ax.set_ylabel("Entropy (nats)")
-            ax.set_title("Policy Entropy (stays well below ln(L))")
+            ax.set_title("Policy Entropy (nats)")
         else:
             ax.plot(xs, ys, color=_PALETTE[3], alpha=0.7, linewidth=1.2, label="KL(π || π_BC)")
             _add_ema_line(ax, xs, ys, color=_PALETTE[0], alpha_ema=0.1, label="EMA (α=0.1)")
@@ -557,10 +674,12 @@ def plot_placement_heatmap(
     _apply_style()
 
     try:
-        from scpt.env.pcb_env import PcbPlacementEnv, EnvConfig
+        from scpt.env.pcb_env import EnvConfig, PcbPlacementEnv, decode_action
+        n_rotations = int(getattr(policy, "n_rotations", getattr(cfg.env, "n_rotations", 1)))
         env_cfg = EnvConfig(
             grid_resolution_mm=cfg.env.grid_resolution_mm,
             min_spacing_mm=cfg.env.min_spacing_mm,
+            n_rotations=n_rotations,
         )
         env = PcbPlacementEnv(board_path, env_cfg)
     except Exception as e:
@@ -608,7 +727,7 @@ def plot_placement_heatmap(
                     action = int(torch.distributions.Categorical(logits=logits).sample().item())
                 else:
                     action = int(logits.argmax().item())
-                row, col = action // W, action % W
+                row, col, _, _ = decode_action(action, H, W, env.n_rotations)
                 if 0 <= row < H and 0 <= col < W:
                     counts[row, col] += 1
                     comp_positions.setdefault(ref_des, []).append((col, row))
@@ -724,6 +843,8 @@ def main(argv: list[str] | None = None) -> None:
         logger.info("Loaded %d log records from %s", len(records), args.log_json)
         plot_reward_curve(records, out_dir)
         plot_episode_return_curve(records, out_dir)
+        plot_episode_quality_curves(records, out_dir)
+        plot_heldout_eval_curves(records, out_dir)
         plot_lambda_curve(records, out_dir)
         plot_phi_c_curve(records, out_dir)
         plot_j_c_breakdown(records, out_dir)
@@ -753,18 +874,35 @@ def main(argv: list[str] | None = None) -> None:
         model_pair_dim = ckpt_cfg_dict.get("model", {}).get("pair_dim", cfg.model.pair_dim)
         model_n_heads = ckpt_cfg_dict.get("model", {}).get("n_heads", cfg.model.n_heads)
         model_n_layers = ckpt_cfg_dict.get("model", {}).get("n_layers", cfg.model.n_layers)
+        pol_sd = ckpt["policy_state"]
+        n_rotations = (
+            int(pol_sd["logit_head.weight"].shape[0])
+            if "logit_head.weight" in pol_sd
+            else int(ckpt_cfg_dict.get("env", {}).get("n_rotations", getattr(cfg.env, "n_rotations", 1)))
+        )
 
-        policy = SCPTPolicy(d=model_d, pair_dim=model_pair_dim, n_heads=model_n_heads, n_layers=model_n_layers)
-        policy.load_state_dict(ckpt["policy_state"])
+        policy = SCPTPolicy(
+            d=model_d, pair_dim=model_pair_dim, n_heads=model_n_heads,
+            n_layers=model_n_layers, n_rotations=n_rotations,
+        )
+        policy.load_state_dict(pol_sd)
 
         encoder = None
         if "encoder_state" in ckpt and ckpt["encoder_state"] is not None:
-            from scpt.model.gnn_encoder import HeteroPCBEncoder
+            from scpt.model.gnn_encoder import DEFAULT_NODE_DIMS, HeteroPCBEncoder
+            enc_sd = ckpt["encoder_state"]
+            mp_indices = {
+                int(k.split(".")[1])
+                for k in enc_sd
+                if k.startswith("mp_layers.") and len(k.split(".")) > 2 and k.split(".")[1].isdigit()
+            }
+            n_mp_layers = (max(mp_indices) + 1) if mp_indices else 0
             encoder = HeteroPCBEncoder(
-                node_dims={"component": 6, "pad": 4, "net": 6},
+                node_dims=DEFAULT_NODE_DIMS,
                 hidden=model_d,
+                n_mp_layers=n_mp_layers,
             )
-            encoder.load_state_dict(ckpt["encoder_state"])
+            encoder.load_state_dict(enc_sd)
             encoder.eval()
 
         plot_placement_heatmap(

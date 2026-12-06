@@ -179,3 +179,53 @@ def test_clearance_normalised_by_board_area():
     src = inspect.getsource(pcb_env.PcbPlacementEnv._compute_costs)
     assert "board_area" in src, "_compute_costs must divide by board_area"
     assert "raw_clearance" in src, "_compute_costs must store raw_clearance before dividing"
+
+
+def test_mask_includes_active_component_minkowski_sum():
+    """Regression: mask must block placed_half + active_half (Minkowski sum),
+    not just placed_half alone."""
+    from scpt.env.pcb_env import compute_action_mask
+
+    res = 0.5
+    # Both U1 and U2 are 4.0 x 2.0 mm (half_w = 2.0 mm each -> Minkowski half_w = 4.0 mm = 8 cells).
+    design = _make_design(
+        comps=[_make_component("U1", 4.0, 2.0), _make_component("U2", 4.0, 2.0)],
+        positions=[_placed(10.25, 10.25), None],
+    )
+    W = H = 40
+    mask = compute_action_mask(design, active_comp_idx=1, H=H, W=W, res=res, min_spacing_mm=0.2)
+    mask_2d = mask.reshape(H, W)
+    cx = cy = 20  # cell center (10.25, 10.25)
+
+    # Distance 3.0 mm (+6 cells) is OUTSIDE U1's own box (2.0 mm) but INSIDE the
+    # Minkowski sum (4.0 mm) -> placing U2 there overlaps U1 by 1.0 mm -> MUST be masked!
+    assert mask_2d[cy, cx + 6] == 0.0, "Minkowski sum failed: overlapping cell +6 was legal"
+    assert mask_2d[cy, cx - 6] == 0.0, "Minkowski sum failed: overlapping cell -6 was legal"
+    # Distance 4.5 mm (+9 cells) clears both half-widths (4.0 mm) -> legal!
+    assert mask_2d[cy, cx + 9] == 1.0, "Clear cell +9 should be legal"
+
+
+def test_mask_is_rotation_aware():
+    """A 6x1 mm rectangular active part placed near an obstacle should be illegal
+    at 0 deg (horizontal collision) and legal at 90 deg (vertical clearance)."""
+    from scpt.env.pcb_env import compute_action_mask
+
+    res = 0.5
+    # Placed U1 (2x2 mm) at cell center (10.25, 10.25): x in [9.25, 11.25].
+    # Active U2 is 6x1 mm: at 0 deg half_w=3.0 (collides at x=12.75 since 12.75-3.0=9.75 < 11.25),
+    # at 90 deg half_w=0.5 (fits at x=12.75 since 12.75-0.5=12.25 > 11.25!).
+    design = _make_design(
+        comps=[_make_component("U1", 2.0, 2.0), _make_component("U2", 6.0, 1.0)],
+        positions=[_placed(10.25, 10.25), None],
+    )
+    W = H = 40
+    mask = compute_action_mask(
+        design, active_comp_idx=1, H=H, W=W, res=res, min_spacing_mm=0.2, n_rotations=4
+    )
+    mask_3d = mask.reshape(4, H, W)
+    cy = 20
+    test_cx = 25  # x = 12.75 (2.5 mm right of U1 center)
+    assert mask_3d[0, cy, test_cx] == 0.0, "0 deg horizontal placement collides and must be masked"
+    assert mask_3d[1, cy, test_cx] == 1.0, "90 deg vertical placement clears U1 and must be legal"
+    assert mask_3d[2, cy, test_cx] == 0.0, "180 deg horizontal placement collides and must be masked"
+    assert mask_3d[3, cy, test_cx] == 1.0, "270 deg vertical placement clears U1 and must be legal"

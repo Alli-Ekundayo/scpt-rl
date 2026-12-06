@@ -2,14 +2,14 @@
 
 Wraps the `pcb_parser` Rust wheel (PyO3) to provide:
 - `reset()` / `step(action)` / `action_mask` per Gymnasium API
-- Tier 0/1/2 cost computation via pcb_parser primitives
-- Action space: Discrete(H*W) — flat grid cell index, rotation fixed at 0° for v1
+- Rotation-aware Minkowski-sum action masking (prevents component overlap)
+- Normalized Tier 0/1/2 cost computation via pcb_parser primitives
+- Action space: Discrete(n_rotations * H * W) — flat (rotation, y, x) index
+- Completed-episode metrics (final HPWL, expert HPWL ratio, true overlap mm²)
 
 The design state lives in Python as a dict (parsed from the JSON returned by
 pcb_parser.load_kicad_pcb). Each step mutates the placement in the dict and
-re-serializes to JSON for geometry calls. This JSON hop is a known v1 cost —
-a future pass can add a `#[pyclass] PcbDesign` with mutators to avoid it if
-profiling says so.
+re-serializes to JSON for geometry calls.
 """
 from __future__ import annotations
 
@@ -23,12 +23,62 @@ import numpy as np
 import pcb_parser
 
 
+# ---------------------------------------------------------------------------
+# Action encoding / decoding helpers (shared by env, BC, eval, bake, viz)
+# ---------------------------------------------------------------------------
+
+def rotation_angles(n_rotations: int) -> tuple[float, ...]:
+    """Return allowed discrete rotation angles in degrees (e.g. (0, 90, 180, 270))."""
+    r = max(1, int(n_rotations))
+    if r == 1:
+        return (0.0,)
+    step = 360.0 / float(r)
+    return tuple(i * step for i in range(r))
+
+
+def encode_action(cell_y: int, cell_x: int, rot_idx: int, H: int, W: int) -> int:
+    """Encode (cell_y, cell_x, rot_idx) into a flat action index."""
+    return int(rot_idx) * (H * W) + int(cell_y) * W + int(cell_x)
+
+
+def decode_action(action: int, H: int, W: int, n_rotations: int = 1) -> tuple[int, int, int, float]:
+    """Decode a flat action index into ``(cell_y, cell_x, rot_idx, rotation_deg)``."""
+    n_cells = H * W
+    r = max(1, int(n_rotations))
+    if r <= 1:
+        rot_idx = 0
+        cell_idx = int(action)
+    else:
+        rot_idx = int(action) // n_cells
+        cell_idx = int(action) % n_cells
+    cell_y = cell_idx // W
+    cell_x = cell_idx % W
+    rot_deg = float(rot_idx) * (360.0 / float(r)) if r > 1 else 0.0
+    return cell_y, cell_x, rot_idx, rot_deg
+
+
+def nearest_rotation_index(rotation_deg: float, n_rotations: int) -> int:
+    """Snap a continuous orientation (degrees) to the nearest discrete rotation index."""
+    r = max(1, int(n_rotations))
+    if r <= 1:
+        return 0
+    step = 360.0 / float(r)
+    return int(round((float(rotation_deg) % 360.0) / step)) % r
+
+
+# ---------------------------------------------------------------------------
+# Environment configuration
+# ---------------------------------------------------------------------------
+
 @dataclass
 class EnvConfig:
     """Hyperparameters that don't change per-episode."""
     grid_resolution_mm: float = 0.5
     min_spacing_mm: float = 0.2
     expert_cut_cost: float = 1.0
+    # Number of discrete orientations in the action space:
+    # 1 = fixed 0 deg (legacy), 4 = {0, 90, 180, 270} deg.
+    n_rotations: int = 1
     # Penalty applied when the mask leaves 0 legal cells (episode terminates).
     # Kept O(15) rather than 100 so rare deadlocks stay commensurate with
     # episode returns (-2 to -50) instead of injecting 1000x MSE outliers into
@@ -43,14 +93,13 @@ class EnvConfig:
     # Reward shaping weight for the centroid-spread penalty.
     # c_spread is in [0, 1] (0 = perfectly spread, 1 = point-mass).
     # A weight of 0.1 adds a term of at most 0.1 to the magnitude of the
-    # per-step reward (which itself is O(−1) from HPWL / board_diag), so the
-    # scale is compatible without re-tuning LR or advantage normalisation.
-    # NOTE: c_spread is intentionally NOT a Lagrangian constraint — the AL
-    # framework's 1/(1−γ) amplification turns consistently-high per-step costs
-    # (c_spread ≈ 0.9 early in training) into phi_c values in the hundreds,
-    # blowing up the quadratic AL penalty past what clip_grad_norm can catch.
+    # per-step reward (which itself is O(-1) from HPWL / board_diag).
     spread_shaping_weight: float = 0.1
 
+
+# ---------------------------------------------------------------------------
+# Footprint geometry & rotation-aware Minkowski-sum action mask
+# ---------------------------------------------------------------------------
 
 def _mask_margin_cells(min_spacing_mm: float, res: float) -> int:
     """Grid-cell padding derived from `min_spacing_mm`.
@@ -58,48 +107,78 @@ def _mask_margin_cells(min_spacing_mm: float, res: float) -> int:
     Uses `floor(min_spacing_mm / res)` instead of `max(1, ceil(...))`: when
     `min_spacing_mm < res` (e.g. 0.2 mm on a 0.5 mm grid), forcing a 1-cell
     margin adds +1.0 mm to every footprint's width and height, inflating small
-    passives by >10x and making dense boards like Blixten >190% masked (nearly
-    100% infeasible).  Sub-cell spacing is enforced continuously via the
-    Lagrangian `c_clearance` cost.
+    passives by >10x and making dense boards like Blixten infeasible. Sub-cell
+    spacing is enforced continuously via the Lagrangian `c_clearance` cost.
     """
     return max(0, int(math.floor(min_spacing_mm / max(res, 1e-6))))
 
 
-def _get_component_half_extents(comp: dict, res: float, margin_cells: int) -> tuple[int, int]:
-    """Derive half-width and half-height (in grid cells) for a component footprint.
+def _rotate_xy(x: float, y: float, rot_deg: float) -> tuple[float, float]:
+    """Rotate (x, y) by `rot_deg` around the origin (matches rust geometry.rs)."""
+    if rot_deg == 0.0:
+        return x, y
+    rad = math.radians(rot_deg)
+    c = math.cos(rad)
+    s = math.sin(rad)
+    return x * c - y * s, x * s + y * c
 
-    Masks only cells whose centres actually lie within the footprint's half-
-    extents (`floor(span / (2 * res))`) plus `margin_cells`.  Because callers
-    slice `[c - half : c + half + 1]`, even `half == 0` always masks the centre
-    cell so two components can never collide on the same cell.
+
+def _get_component_local_aabb(
+    comp: dict,
+    rot_deg: float,
+    res: float,
+) -> tuple[float, float, float, float]:
+    """Signed local AABB ``(min_x, min_y, max_x, max_y)`` in mm after rotation.
+
+    Assumes ``footprint.courtyard.points`` and ``footprint.pads[*].local_pos``
+    are in local footprint coordinates (as guaranteed by ``pcb_parser``).
 
     Tries:
-    1. Courtyard polygon AABB.
-    2. Pad positions bounding box (with 0.5mm assumed pad diameter).
-    3. Conservative fallback of 1 cell + margin.
+    1. Courtyard polygon vertices rotated by ``rot_deg``.
+    2. Pad local positions rotated by ``rot_deg`` expanded by 0.25 mm radius.
+    3. Conservative fallback of ``[-res, +res]`` (1 grid cell half-extent).
     """
     courtyard_pts = comp.get("footprint", {}).get("courtyard", {}).get("points", [])
     if courtyard_pts:
-        xs = [pt[0] for pt in courtyard_pts]
-        ys = [pt[1] for pt in courtyard_pts]
-        cyd_w = max(xs) - min(xs)
-        cyd_h = max(ys) - min(ys)
-        half_w = int(math.floor(cyd_w / (2.0 * res))) + margin_cells
-        half_h = int(math.floor(cyd_h / (2.0 * res))) + margin_cells
-        return half_w, half_h
+        rxs: list[float] = []
+        rys: list[float] = []
+        for pt in courtyard_pts:
+            rx, ry = _rotate_xy(float(pt[0]), float(pt[1]), rot_deg)
+            rxs.append(rx)
+            rys.append(ry)
+        return min(rxs), min(rys), max(rxs), max(rys)
 
     pads = comp.get("footprint", {}).get("pads", [])
-    pxs = [p["local_pos"][0] for p in pads if "local_pos" in p]
-    pys = [p["local_pos"][1] for p in pads if "local_pos" in p]
+    pxs: list[float] = []
+    pys: list[float] = []
+    for p in pads:
+        if "local_pos" in p:
+            rx, ry = _rotate_xy(float(p["local_pos"][0]), float(p["local_pos"][1]), rot_deg)
+            pxs.append(rx)
+            pys.append(ry)
     if pxs and pys:
-        pad_w = (max(pxs) - min(pxs)) + 0.5
-        pad_h = (max(pys) - min(pys)) + 0.5
-        half_w = int(math.floor(pad_w / (2.0 * res))) + margin_cells
-        half_h = int(math.floor(pad_h / (2.0 * res))) + margin_cells
-        return half_w, half_h
+        pad_half = 0.25
+        return min(pxs) - pad_half, min(pys) - pad_half, max(pxs) + pad_half, max(pys) + pad_half
 
-    half_w = 1 + margin_cells
-    half_h = 1 + margin_cells
+    fallback = max(float(res), 0.5)
+    return -fallback, -fallback, fallback, fallback
+
+
+def _get_component_half_extents(
+    comp: dict,
+    res: float,
+    margin_cells: int,
+    rot_deg: float = 0.0,
+) -> tuple[int, int]:
+    """Derive half-width and half-height (in grid cells) for a component footprint.
+
+    Retained for boundary calculations and unit-test compatibility.
+    """
+    min_x, min_y, max_x, max_y = _get_component_local_aabb(comp, rot_deg, res)
+    span_w = max_x - min_x
+    span_h = max_y - min_y
+    half_w = int(math.floor(span_w / (2.0 * max(res, 1e-6)))) + margin_cells
+    half_h = int(math.floor(span_h / (2.0 * max(res, 1e-6)))) + margin_cells
     return half_w, half_h
 
 
@@ -110,50 +189,107 @@ def compute_action_mask(
     W: int,
     res: float,
     min_spacing_mm: float,
+    n_rotations: int = 1,
 ) -> np.ndarray:
-    """Overlap + clearance mask over the placement grid (1 = legal).
+    """Rotation-aware Minkowski-sum overlap + board-boundary mask (1 = legal).
 
-    For each already-placed component (``positions[i] is not None``), masks
-    all grid cells covered by its bounding box plus a ``min_spacing_mm``
-    clearance margin.  Also masks the border band where centring the active
-    component would push its footprint past a board edge.
+    Returns a flat float32 array of shape ``(n_rotations * H * W,)`` indexed as
+    ``rot_idx * (H * W) + row * W + col``.
+
+    For each candidate rotation ``rot_deg`` of the active component ``A``:
+    1. **Board boundary guard:** masks cells whose centre would push ``A``'s
+       rotated AABB past any board edge (clamped on tiny fixtures so at least
+       one cell along each axis remains legal).
+    2. **Minkowski-sum overlap guard:** for each already-placed component ``B``
+       (at its actual placed position and orientation), masks every cell centre
+       ``(x_c, y_r)`` where ``A``'s rotated AABB placed at ``(x_c, y_r)`` would
+       overlap ``B``'s rotated world AABB (expanded once by ``margin_mm``).
+       Because ``A``'s own signed local AABB is folded in, two bodies cannot
+       overlap on any legal cell, even for asymmetric or rotated footprints.
 
     Pure function of the design dict so the env and BC pretraining share it.
     """
-    mask = np.ones(H * W, dtype=np.float32)
-    mask_2d = mask.reshape(H, W)
+    n_rot = max(1, int(n_rotations))
+    angles = rotation_angles(n_rot)
+    mask_3d = np.ones((n_rot, H, W), dtype=np.float32)
+
     margin_cells = _mask_margin_cells(min_spacing_mm, res)
+    margin_mm = margin_cells * res
     board_bounds = design["board"]["bounds"]
+    bx = float(board_bounds["x"])
+    by = float(board_bounds["y"])
+    bw = float(board_bounds["w"])
+    bh = float(board_bounds["h"])
+    eps = 1e-9
 
-    # Guard 1: active component's own footprint vs. board boundary.
-    active_comp = design["components"][active_comp_idx]
-    a_half_w, a_half_h = _get_component_half_extents(active_comp, res, margin_cells)
-    # On diminutive boards / test fixtures, clamp boundary exclusion
-    # to ensure the active component is not 100% locked out from the center.
-    a_half_h = min(a_half_h, max(0, (H - 1) // 2))
-    a_half_w = min(a_half_w, max(0, (W - 1) // 2))
-    if a_half_h > 0:
-        mask_2d[:a_half_h, :] = 0.0
-        mask_2d[H - a_half_h :, :] = 0.0
-    if a_half_w > 0:
-        mask_2d[:, :a_half_w] = 0.0
-        mask_2d[:, W - a_half_w :] = 0.0
+    components = design["components"]
+    active_comp = components[active_comp_idx]
+    active_aabbs = [_get_component_local_aabb(active_comp, deg, res) for deg in angles]
 
-    for i, p in enumerate(design["placement"]["positions"]):
+    # Guard 1: active component's own rotated footprint vs. board boundary.
+    for r_idx, (a_min_x, a_min_y, a_max_x, a_max_y) in enumerate(active_aabbs):
+        # Cell c has centre bx + (c + 0.5) * res.
+        # Need bx + (c + 0.5)*res + a_min_x >= bx + margin_mm  and
+        #      bx + (c + 0.5)*res + a_max_x <= bx + bw - margin_mm.
+        c_left = max(0, int(math.ceil((-a_min_x + margin_mm - eps) / res - 0.5)))
+        c_right_excl = min(W, int(math.floor((bw - a_max_x - margin_mm + eps) / res - 0.5)) + 1)
+        r_top = max(0, int(math.ceil((-a_min_y + margin_mm - eps) / res - 0.5)))
+        r_bot_excl = min(H, int(math.floor((bh - a_max_y - margin_mm + eps) / res - 0.5)) + 1)
+
+        # On diminutive boards / test fixtures, clamp so the active component
+        # is never 100% locked out purely by board-edge exclusion.
+        if c_left >= c_right_excl:
+            mid_c = W // 2
+            c_left, c_right_excl = mid_c, min(W, mid_c + 1)
+        if r_top >= r_bot_excl:
+            mid_r = H // 2
+            r_top, r_bot_excl = mid_r, min(H, mid_r + 1)
+
+        if r_top > 0:
+            mask_3d[r_idx, :r_top, :] = 0.0
+        if r_bot_excl < H:
+            mask_3d[r_idx, r_bot_excl:, :] = 0.0
+        if c_left > 0:
+            mask_3d[r_idx, :, :c_left] = 0.0
+        if c_right_excl < W:
+            mask_3d[r_idx, :, c_right_excl:] = 0.0
+
+    # Guard 2: Minkowski sum against every already-placed component.
+    positions = design["placement"]["positions"]
+    for i, p in enumerate(positions):
         if p is None or i == active_comp_idx:
             continue
         pos = p["position"]
-        cx = int((pos[0] - board_bounds["x"]) / res)
-        cy = int((pos[1] - board_bounds["y"]) / res)
-        comp = design["components"][i]
-        half_w, half_h = _get_component_half_extents(comp, res, margin_cells)
-        r_min = max(0, cy - half_h)
-        r_max = min(H, cy + half_h + 1)
-        c_min = max(0, cx - half_w)
-        c_max = min(W, cx + half_w + 1)
-        mask_2d[r_min:r_max, c_min:c_max] = 0.0
+        px, py = float(pos[0]), float(pos[1])
+        p_rot = float(p.get("rotation_deg", 0.0))
+        b_min_x, b_min_y, b_max_x, b_max_y = _get_component_local_aabb(components[i], p_rot, res)
+        world_bx0 = px + b_min_x
+        world_bx1 = px + b_max_x
+        world_by0 = py + b_min_y
+        world_by1 = py + b_max_y
 
-    return mask_2d.ravel()
+        # Exact centre cell of placed component (always blocked even for zero-area dummies).
+        cx = int((px - bx) / res)
+        cy = int((py - by) / res)
+
+        for r_idx, (a_min_x, a_min_y, a_max_x, a_max_y) in enumerate(active_aabbs):
+            # Overlap occurs iff x_lo < x_c < x_hi and y_lo < y_r < y_hi.
+            x_lo = world_bx0 - a_max_x - margin_mm
+            x_hi = world_bx1 - a_min_x + margin_mm
+            y_lo = world_by0 - a_max_y - margin_mm
+            y_hi = world_by1 - a_min_y + margin_mm
+
+            c_min = max(0, int(math.floor((x_lo - bx + eps) / res - 0.5)) + 1)
+            c_max = min(W, int(math.ceil((x_hi - bx - eps) / res - 0.5)))
+            r_min = max(0, int(math.floor((y_lo - by + eps) / res - 0.5)) + 1)
+            r_max = min(H, int(math.ceil((y_hi - by - eps) / res - 0.5)))
+
+            if r_min < r_max and c_min < c_max:
+                mask_3d[r_idx, r_min:r_max, c_min:c_max] = 0.0
+            if 0 <= cy < H and 0 <= cx < W:
+                mask_3d[r_idx, cy, cx] = 0.0
+
+    return mask_3d.ravel()
 
 
 @dataclass
@@ -171,9 +307,8 @@ class _EnvState:
 class PcbPlacementEnv(gym.Env):
     """Gymnasium env for SCPT-RL placement.
 
-    Action space: Discrete(H*W) — flat grid cell index.
-    Observation: dict with keys matching the spec §4.3 (action_mask, grid_xy,
-    placed_comp_indices, etc.). v1 observation is a dict of numpy arrays.
+    Action space: ``Discrete(n_rotations * H * W)`` — flat ``(rot_idx, y, x)`` index.
+    Observation: dict with keys ``action_mask``, ``grid_xy``, ``placed_comp_indices``.
     """
     metadata = {"render_modes": []}
 
@@ -181,8 +316,9 @@ class PcbPlacementEnv(gym.Env):
         super().__init__()
         self.cfg = cfg or EnvConfig()
         self.board_path = str(board_path)
+        self.n_rotations = max(1, int(self.cfg.n_rotations))
 
-        # Initial parse.
+        # Initial parse (contains the human expert's placement).
         self._initial_json = pcb_parser.load_kicad_pcb(self.board_path)
         initial = json.loads(self._initial_json)
 
@@ -199,13 +335,23 @@ class PcbPlacementEnv(gym.Env):
                     bounds = {"x": min_x, "y": min_y, "w": max_x - min_x, "h": max_y - min_y}
                     initial["board"]["bounds"] = bounds
                     self._initial_json = json.dumps(initial)
+
+        self.board_bounds = dict(bounds)
+        self.board_area = float(bounds["w"]) * float(bounds["h"])
+        self.board_diag = math.sqrt(float(bounds["w"]) ** 2 + float(bounds["h"]) ** 2)
         self.W = max(1, int(bounds["w"] / self.cfg.grid_resolution_mm))
         self.H = max(1, int(bounds["h"] / self.cfg.grid_resolution_mm))
-        self.action_space = gym.spaces.Discrete(self.H * self.W)
+
+        # Expert baselines on the parsed board (using the expert's real positions + rotations).
+        self.expert_hpwl_mm = float(pcb_parser.hpwl(self._initial_json))
+        self.expert_overlap_mm2 = float(pcb_parser.clearance_cost(self._initial_json, 0.0))
+
+        n_actions = self.n_rotations * self.H * self.W
+        self.action_space = gym.spaces.Discrete(n_actions)
 
         # Observation space: dict of flat arrays sized per grid.
         self.observation_space = gym.spaces.Dict({
-            "action_mask": gym.spaces.Box(0.0, 1.0, shape=(self.H * self.W,), dtype=np.float32),
+            "action_mask": gym.spaces.Box(0.0, 1.0, shape=(n_actions,), dtype=np.float32),
             "grid_xy": gym.spaces.Box(-1e6, 1e6, shape=(self.H * self.W, 2), dtype=np.float32),
             "placed_comp_indices": gym.spaces.Box(0, self.cfg.max_components, shape=(self.cfg.max_components,), dtype=np.int64),
         })
@@ -247,9 +393,10 @@ class PcbPlacementEnv(gym.Env):
             raise RuntimeError("step() called before reset()")
         st = self.state
 
-        # Action is flat grid index. Convert to world coords.
-        cell_y = action // st.W
-        cell_x = action % st.W
+        # Action is flat (rot_idx, cell_y, cell_x) index. Convert to world coords + orientation.
+        cell_y, cell_x, _rot_idx, rotation_deg = decode_action(
+            int(action), st.H, st.W, self.n_rotations
+        )
         bounds = st.design["board"]["bounds"]
         x = bounds["x"] + (cell_x + 0.5) * self.cfg.grid_resolution_mm
         y = bounds["y"] + (cell_y + 0.5) * self.cfg.grid_resolution_mm
@@ -266,7 +413,7 @@ class PcbPlacementEnv(gym.Env):
         st.design["placement"]["positions"][active_idx] = {
             "component_idx": active_idx,
             "position": [x, y],
-            "rotation_deg": 0.0,
+            "rotation_deg": rotation_deg,
             "bottom_layer": False,
         }
         st.placed_count += 1
@@ -275,7 +422,7 @@ class PcbPlacementEnv(gym.Env):
         # Re-serialize for Rust geometry calls.
         st.design_json = json.dumps(st.design)
 
-        # Compute costs.
+        # Compute normalized costs.
         costs = self._compute_costs(active_ref_des, bounds)
 
         # Check infeasibility for next step.
@@ -287,30 +434,27 @@ class PcbPlacementEnv(gym.Env):
             mask = self._compute_mask(next_ref_des)
             if mask.sum() == 0:
                 costs["c_infeasible"] = self.cfg.infeasible_penalty
+                ep_metrics = self._compute_episode_metrics(infeasible=True)
                 return self._build_obs(), -self.cfg.infeasible_penalty, True, False, {
-                    "costs": costs, "infeasible": True,
+                    "costs": costs,
+                    "infeasible": True,
+                    "episode_metrics": ep_metrics,
                 }
 
-        # Reward signal.
-        #
-        # Primary: negative HPWL normalised by board diagonal.
-        # Raw HPWL is in mm (O(500)–O(2000)); dividing by the board diagonal
-        # brings the reward to O(−1), commensurate with normalised advantages.
-        #
-        # Shaping: subtract a spread penalty (c_spread ∈ [0,1]) scaled by
-        # spread_shaping_weight (default 0.1).  This counters the HPWL-collapse
-        # failure mode where the policy learns to stack everything at one corner.
-        # c_spread is NOT a Lagrangian constraint — see EnvConfig.spread_shaping_weight
-        # for the full reasoning.  Constraint costs (clearance, partition) are
-        # handled exclusively by the PPO-EAL Lagrangian — not subtracted here.
-        board_diag = math.sqrt(bounds["w"] ** 2 + bounds["h"] ** 2)
+        # Reward signal:
+        # c_hpwl is already normalized by board_diag in _compute_costs(), so
+        # both the reward critic and the c_hpwl constraint critic share the
+        # same O(0.1–1) per-step dimensionless scale across all board sizes.
         reward = (
-            -costs.get("c_hpwl", 0.0) / max(board_diag, 1.0)
+            -costs.get("c_hpwl", 0.0)
             - self.cfg.spread_shaping_weight * costs.get("c_spread", 0.0)
         )
 
         terminated = st.placed_count == len(st.placement_order)
-        return self._build_obs(), reward, terminated, False, {"costs": costs}
+        info: dict = {"costs": costs}
+        if terminated:
+            info["episode_metrics"] = self._compute_episode_metrics(infeasible=False)
+        return self._build_obs(), reward, terminated, False, info
 
     def current_design(self) -> dict:
         if self.state is None:
@@ -333,28 +477,45 @@ class PcbPlacementEnv(gym.Env):
     # Internals
     # ------------------------------------------------------------------
 
+    def _compute_episode_metrics(self, infeasible: bool) -> dict:
+        """Compute full-board episode quality metrics at episode end."""
+        st = self.state
+        final_hpwl_mm = float(pcb_parser.hpwl(st.design_json))
+        final_overlap_mm2 = float(pcb_parser.clearance_cost(st.design_json, 0.0))
+        final_clearance_mm2 = float(pcb_parser.clearance_cost(st.design_json, self.cfg.min_spacing_mm))
+        hpwl_ratio = (
+            final_hpwl_mm / self.expert_hpwl_mm
+            if self.expert_hpwl_mm > 1e-6
+            else None
+        )
+        n_total = len(st.placement_order)
+        return {
+            "final_hpwl_mm": final_hpwl_mm,
+            "expert_hpwl_mm": self.expert_hpwl_mm,
+            "hpwl_ratio": hpwl_ratio,
+            "final_overlap_mm2": final_overlap_mm2,
+            "expert_overlap_mm2": self.expert_overlap_mm2,
+            "final_clearance_mm2": final_clearance_mm2,
+            "board_area_mm2": self.board_area,
+            "placed_count": st.placed_count,
+            "total_components": n_total,
+            "placed_fraction": st.placed_count / max(n_total, 1),
+            "infeasible": bool(infeasible),
+        }
+
     def _compute_costs(self, moved_ref_des: str, bounds: dict | None = None) -> dict[str, float]:
         """Call pcb_parser primitives for the current design state.
 
         Normalisation
         -------------
-        * ``c_clearance``: raw output of ``clearance_cost`` is a sum of
-          pairwise bounding-box overlap *areas* in mm², which grows as
-          O(P²·component_area) and easily reaches millions when components
-          are stacked.  Dividing by board area gives a dimensionless value
-          in [0, ∞) that is O(1) for a heavily overlapping layout and 0
-          for a clean one — commensurate with the reward signal.
-        * ``c_hpwl``: raw HPWL is in mm (O(500)–O(2000)).  Normalisation
-          happens in ``step()`` where it enters the reward.
-        * ``c_spread``: measures how clustered the placed components are.
-          It equals ``max(0, 1 - normalised_spread)``, where
-          ``normalised_spread = (std_x + std_y) / board_diagonal``.
-          Value 0 = perfectly spread (good); value 1 = all components at
-          exactly the same point (worst case).  Only meaningful once ≥ 2
-          components are placed; returns 0.0 on the first step (nothing to
-          measure yet).  Used as a **reward shaping term** (not a Lagrangian
-          constraint) — see ``EnvConfig.spread_shaping_weight``.
-          No Rust call needed — pure Python over the positions dict.
+        * ``c_clearance``: raw output of ``clearance_cost`` (mm²) divided by
+          ``board_area`` → dimensionless overlap fraction per step.
+        * ``c_hpwl``: incremental HPWL (mm) divided by ``board_diag`` →
+          dimensionless per-step wirelength in board-diagonal units, matching
+          the reward scale so the constraint critic and per-step budget are
+          comparable across boards of any size.
+        * ``c_spread``: ``max(0, 1 - (std_x + std_y) / board_diag)`` in [0, 1],
+          used as reward shaping (not a Lagrangian constraint).
         """
         if bounds is None:
             bounds = self.state.design["board"]["bounds"]
@@ -362,6 +523,9 @@ class PcbPlacementEnv(gym.Env):
         board_diag = math.sqrt(bounds["w"] ** 2 + bounds["h"] ** 2)
         raw_clearance = pcb_parser.clearance_cost(
             self.state.design_json, self.cfg.min_spacing_mm
+        )
+        raw_hpwl_inc = pcb_parser.hpwl_incremental(
+            self.state.design_json, moved_ref_des
         )
 
         # Centroid spread: std of placed component x- and y-positions,
@@ -379,14 +543,14 @@ class PcbPlacementEnv(gym.Env):
             ) / max(board_diag, 1.0)
             c_spread = max(0.0, 1.0 - spread)
         else:
-            # Only one component placed — spread is undefined; no penalty yet.
             c_spread = 0.0
 
         return {
             # Dimensionless: overlap_area_mm2 / board_area_mm2.
             "c_clearance": raw_clearance / max(board_area, 1.0),
-            "c_hpwl": pcb_parser.hpwl_incremental(self.state.design_json, moved_ref_des),
-            # v1: partition cut not exposed yet — always 0.0; see docstring above.
+            # Dimensionless: incremental HPWL (mm) / board diagonal (mm).
+            "c_hpwl": raw_hpwl_inc / max(board_diag, 1.0),
+            # v1: partition cut not exposed yet — always 0.0.
             "c_partition": 0.0,
             "b_partition": 1.15 * self.cfg.expert_cut_cost,
             # Centroid clustering penalty: 0 = spread, 1 = all at one point.
@@ -396,7 +560,7 @@ class PcbPlacementEnv(gym.Env):
         }
 
     def _compute_mask(self, active_ref_des: str) -> np.ndarray:
-        """Overlap + clearance mask over the placement grid.
+        """Rotation-aware overlap + clearance mask over the placement grid.
 
         Thin wrapper around :func:`compute_action_mask` (shared with BC
         pretraining so expert supervision uses the exact same action space).
@@ -407,6 +571,7 @@ class PcbPlacementEnv(gym.Env):
             else 0
         )
         active_comp_idx = self.state.placement_order[active_order_idx]
+        n_rot = getattr(self, "n_rotations", max(1, int(getattr(self.cfg, "n_rotations", 1))))
         return compute_action_mask(
             self.state.design,
             active_comp_idx,
@@ -414,6 +579,7 @@ class PcbPlacementEnv(gym.Env):
             self.W,
             self.cfg.grid_resolution_mm,
             self.cfg.min_spacing_mm,
+            n_rotations=n_rot,
         )
 
     def _build_obs(self) -> dict[str, np.ndarray]:
@@ -436,7 +602,7 @@ class PcbPlacementEnv(gym.Env):
             next_ref_des = st.design["components"][next_idx]["ref_des"]
             action_mask = self._compute_mask(next_ref_des)
         else:
-            action_mask = np.zeros(self.H * self.W, dtype=np.float32)
+            action_mask = np.zeros(self.n_rotations * self.H * self.W, dtype=np.float32)
 
         return {
             "action_mask": action_mask,

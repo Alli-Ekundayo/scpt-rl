@@ -48,3 +48,36 @@ def test_clearance_accepts_min_spacing_arg():
 def test_hpwl_invalid_json_raises():
     with pytest.raises(Exception):
         pcb_parser.hpwl("not valid json")
+
+
+def test_clearance_positive_when_two_parts_at_same_point_real_board():
+    """Regression: courtyards must be in local footprint coordinates so placing
+    two parts from a real KiCad board at the exact same point yields cost > 0."""
+    import json
+
+    board_path = Path(__file__).parent.parent / "dataset" / "base_raw" / "PModBoard.kicad_pcb"
+    if not board_path.exists():
+        board_path = FIXTURE
+    d = json.loads(pcb_parser.load_kicad_pcb(str(board_path)))
+    assert len(d["components"]) >= 2
+
+    # Verify courtyards are localized (not offset to expert board coordinates).
+    for i, comp in enumerate(d["components"]):
+        pts = comp["footprint"]["courtyard"]["points"]
+        if pts:
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            cx = 0.5 * (min(xs) + max(xs))
+            cy = 0.5 * (min(ys) + max(ys))
+            assert abs(cx) < 20.0 and abs(cy) < 20.0, f"{comp['ref_des']} courtyard looks world-shifted: ({cx}, {cy})"
+
+    # Place first two components at the exact same point.
+    d["placement"]["positions"] = [None] * len(d["components"])
+    d["placement"]["positions"][0] = {
+        "component_idx": 0, "position": [10.0, 10.0], "rotation_deg": 0.0, "bottom_layer": False,
+    }
+    d["placement"]["positions"][1] = {
+        "component_idx": 1, "position": [10.0, 10.0], "rotation_deg": 0.0, "bottom_layer": False,
+    }
+    c = pcb_parser.clearance_cost(json.dumps(d), 0.0)
+    assert c > 0.0, f"Two parts at the same point must give clearance_cost > 0, got {c}"

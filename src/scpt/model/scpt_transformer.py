@@ -53,6 +53,7 @@ class SCPTPolicy(nn.Module):
         n_freq: int = 8,
         min_length_scale: float = 0.03,
         max_length_scale: float = 1.0,
+        n_rotations: int = 1,
     ):
         super().__init__()
         self.d = d
@@ -60,6 +61,7 @@ class SCPTPolicy(nn.Module):
         self.n_layers = n_layers
         self.grid_spatial_dim = grid_spatial_dim
         self.n_freq = n_freq
+        self.n_rotations = max(1, int(n_rotations))
         self.max_query_tokens = max_grid_chunk if max_grid_chunk is not None else max_query_tokens
 
         # Spatial encoding: raw board coordinates (mm) are normalised per board
@@ -86,8 +88,10 @@ class SCPTPolicy(nn.Module):
             for _ in range(n_layers)
         ])
 
-        # Final projection to logit over grid cells.
-        self.logit_head = nn.Linear(d, 1)
+        # Final projection to logits over (grid cell × discrete rotations).
+        # Predicting all `n_rotations` orientations from the shared cross-attention
+        # cell embedding costs ~0 extra FLOPs compared to 1 orientation.
+        self.logit_head = nn.Linear(d, self.n_rotations)
 
         # Learnable "null" key/value.  It is used as the only context when
         # P = 0 and is ALWAYS appended to the placed-component context
@@ -125,7 +129,7 @@ class SCPTPolicy(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-sample (center, scale) so that legal grid cells map into [-1, 1].
 
-        grid_xy: (B, L, 2).  action_mask: optional (B, L) float (>0.5 = legal).
+        grid_xy: (B, L, 2).  action_mask: optional (B, R*L) float (>0.5 = legal).
         Returns center (B, 1, 2) and scale (B, 1, 1).
         The scale is isotropic (max half-extent over both axes) so that
         Euclidean distances in normalised space are proportional to mm.
@@ -136,7 +140,12 @@ class SCPTPolicy(nn.Module):
             lo = grid_xy.amin(dim=1, keepdim=True)
             hi = grid_xy.amax(dim=1, keepdim=True)
         else:
-            legal = (action_mask > 0.5).unsqueeze(-1)  # (B, L, 1)
+            B, L = grid_xy.shape[:2]
+            if action_mask.shape[1] != L and L > 0 and action_mask.shape[1] % L == 0:
+                R = action_mask.shape[1] // L
+                legal = (action_mask.view(B, R, L) > 0.5).any(dim=1).unsqueeze(-1)  # (B, L, 1)
+            else:
+                legal = (action_mask > 0.5).unsqueeze(-1)  # (B, L, 1)
             any_legal = legal.any(dim=1, keepdim=True)  # (B, 1, 1)
             inf = torch.tensor(float("inf"), dtype=grid_xy.dtype, device=grid_xy.device)
             lo = torch.where(legal, grid_xy, inf).amin(dim=1, keepdim=True)
@@ -261,8 +270,15 @@ class SCPTPolicy(nn.Module):
             H_c = self.query_proj(q_in)
             for layer in self.attn_layers:
                 H_c = layer(H_c, K_in, V_in, kv_mask=attn_kv_mask, attn_bias=bias)
-            l_c = self.logit_head(H_c).squeeze(-1)
+            l_c = self.logit_head(H_c)  # (B, Lc, R)
             return l_c.masked_fill(m_in < 0.5, float("-inf"))
+
+        R = self.n_rotations
+        if action_mask.shape[1] != R * L:
+            raise ValueError(
+                f"action_mask length {action_mask.shape[1]} != n_rotations * L ({R} * {L})"
+            )
+        mask_3d = action_mask.view(B, R, L)
 
         # Chunk along L if total query tokens (B * L) exceeds max_query_tokens.
         # Queries only cross-attend to placed components (no inter-query
@@ -281,13 +297,16 @@ class SCPTPolicy(nn.Module):
             cell_chunk = cell_norm[:, start:end]
             z_b = z_star.unsqueeze(1).expand(B, end - start, -1)
             q_in = torch.cat([z_b, self._pos_enc(cell_chunk)], dim=-1)
-            m_in = action_mask[:, start:end]
+            # (B, Lc, R)
+            m_in = mask_3d[:, :, start:end].transpose(1, 2)
             if use_cp:
                 l_chunk = checkpoint.checkpoint(_run, q_in, m_in, cell_chunk, K, V, use_reentrant=False)
             else:
                 l_chunk = _run(q_in, m_in, cell_chunk, K, V)
             logits_chunks.append(l_chunk)
-        return torch.cat(logits_chunks, dim=-1) if len(logits_chunks) > 1 else logits_chunks[0]
+        logits_lr = torch.cat(logits_chunks, dim=1) if len(logits_chunks) > 1 else logits_chunks[0]
+        # (B, L, R) -> (B, R, L) -> (B, R * L) matching env action = rot_idx * L + cell_idx
+        return logits_lr.transpose(1, 2).reshape(B, R * L)
 
 
 class _CrossAttentionLayer(nn.Module):

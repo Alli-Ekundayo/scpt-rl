@@ -116,7 +116,15 @@ fn convert_component(cr: &ComponentRecord) -> Component {
         ref_des: cr.ref_des.clone(),
         footprint: Footprint {
             pads: cr.pins.iter().map(convert_pad).collect(),
-            courtyard: polygon_from_points(&cr.courtyard_polygon),
+            // kicad_parser stores courtyard_polygon in world coordinates
+            // (already rotated + translated by cr.orientation_deg and cr.position).
+            // SCPT IR stores footprint geometry (pads AND courtyard) in the local
+            // footprint frame so geometry.rs can transform by any candidate placement.
+            courtyard: world_to_local_polygon(
+                &cr.courtyard_polygon,
+                cr.position,
+                cr.orientation_deg,
+            ),
             silkscreen: vec![], // v1: not extracted from kicad_parser
         },
         value: cr.value.clone(),
@@ -169,6 +177,24 @@ fn convert_net(
 fn polygon_from_points(pts: &[Point2D]) -> Polygon {
     Polygon {
         points: pts.iter().map(|p| Vec2(p.x, p.y)).collect(),
+    }
+}
+
+/// Inverse-transform world-space courtyard points back into the component's
+/// local footprint frame (undoing `kicad_parser::geometry::transform_local_to_world`).
+fn world_to_local_polygon(pts: &[Point2D], pos: Point2D, orientation_deg: f64) -> Polygon {
+    let rad = (-orientation_deg).to_radians();
+    let c = rad.cos();
+    let s = rad.sin();
+    Polygon {
+        points: pts
+            .iter()
+            .map(|p| {
+                let dx = p.x - pos.x;
+                let dy = p.y - pos.y;
+                Vec2(dx * c - dy * s, dx * s + dy * c)
+            })
+            .collect(),
     }
 }
 
@@ -318,10 +344,21 @@ fn build_placement_state(
         .collect();
 
     // Area-descending placement order, ties broken by ref_des ascending.
+    // Fall back to bounding_box area when a footprint has no *.CrtYd polygon.
+    let comp_area = |c: &ComponentRecord| -> f64 {
+        let poly_area = polygon_from_points(&c.courtyard_polygon).area();
+        if poly_area > 0.0 {
+            poly_area
+        } else {
+            let w = (c.bounding_box.max_x - c.bounding_box.min_x).max(0.0);
+            let h = (c.bounding_box.max_y - c.bounding_box.min_y).max(0.0);
+            w * h
+        }
+    };
     let mut order: Vec<usize> = (0..original_components.len()).collect();
     order.sort_by(|&a, &b| {
-        let area_a = polygon_from_points(&original_components[a].courtyard_polygon).area();
-        let area_b = polygon_from_points(&original_components[b].courtyard_polygon).area();
+        let area_a = comp_area(&original_components[a]);
+        let area_b = comp_area(&original_components[b]);
         area_b
             .partial_cmp(&area_a)
             .unwrap()
@@ -436,5 +473,81 @@ mod tests {
         let d = parsed();
         // At least one netclass should exist (from any net with a class name)
         assert!(!d.netclasses.is_empty());
+    }
+
+    #[test]
+    fn test_adapter_localizes_courtyard_and_same_pos_gives_positive_clearance() {
+        // Two footprints at distant expert positions with rotated F.CrtYd graphics.
+        const PCB_WITH_CRTYD: &str = r#"
+(kicad_pcb (version 20240101) (generator pcbnew)
+  (general (thickness 1.6))
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+  )
+  (net 0 "")
+  (net 1 "N1")
+  (footprint "Resistor_SMD:R_0805"
+    (layer "F.Cu")
+    (at 50.0 80.0 90)
+    (property "Reference" "R1")
+    (property "Value" "10k")
+    (fp_line (start -2.0 -1.0) (end 2.0 -1.0) (layer "F.CrtYd") (width 0.05))
+    (fp_line (start 2.0 -1.0) (end 2.0 1.0) (layer "F.CrtYd") (width 0.05))
+    (fp_line (start 2.0 1.0) (end -2.0 1.0) (layer "F.CrtYd") (width 0.05))
+    (fp_line (start -2.0 1.0) (end -2.0 -1.0) (layer "F.CrtYd") (width 0.05))
+    (pad "1" smd rect (at -1.0 0) (size 1.0 1.2) (net 1 "N1") (layers "F.Cu"))
+  )
+  (footprint "Resistor_SMD:R_0805"
+    (layer "F.Cu")
+    (at 10.0 20.0 0)
+    (property "Reference" "R2")
+    (property "Value" "10k")
+    (fp_line (start -2.0 -1.0) (end 2.0 -1.0) (layer "F.CrtYd") (width 0.05))
+    (fp_line (start 2.0 -1.0) (end 2.0 1.0) (layer "F.CrtYd") (width 0.05))
+    (fp_line (start 2.0 1.0) (end -2.0 1.0) (layer "F.CrtYd") (width 0.05))
+    (fp_line (start -2.0 1.0) (end -2.0 -1.0) (layer "F.CrtYd") (width 0.05))
+    (pad "1" smd rect (at -1.0 0) (size 1.0 1.2) (net 1 "N1") (layers "F.Cu"))
+  )
+  (gr_rect (start 0 0) (end 100 100) (layer "Edge.Cuts") (width 0.05))
+)
+"#;
+        let bo = parse_pcb_to_output(PCB_WITH_CRTYD, "crtyd.kicad_pcb", None, None).unwrap();
+        let mut d = board_output_to_pcb_design(bo);
+
+        // Courtyards must be in local coordinates (centered near 0,0, NOT at 50,80).
+        for c in &d.components {
+            assert!(!c.footprint.courtyard.points.is_empty());
+            for pt in &c.footprint.courtyard.points {
+                assert!(
+                    pt.0.abs() <= 2.01 && pt.1.abs() <= 1.01,
+                    "courtyard point not in local frame for {}: ({}, {})",
+                    c.ref_des, pt.0, pt.1
+                );
+            }
+        }
+
+        // At expert positions (50, 80) and (10, 20): zero overlap.
+        assert_eq!(crate::geometry::clearance_cost(&d, 0.2), 0.0);
+
+        // Move both components to the exact same point (30, 30) at 0 deg:
+        // must produce positive overlap (4 x 2 = 8.0 mm^2 at min_spacing=0).
+        d.placement.positions[0] = Some(Placement {
+            component_idx: 0,
+            position: Vec2(30.0, 30.0),
+            rotation_deg: 0.0,
+            bottom_layer: false,
+        });
+        d.placement.positions[1] = Some(Placement {
+            component_idx: 1,
+            position: Vec2(30.0, 30.0),
+            rotation_deg: 0.0,
+            bottom_layer: false,
+        });
+        let overlap = crate::geometry::clearance_cost(&d, 0.0);
+        assert!(
+            (overlap - 8.0).abs() < 1e-6,
+            "two 4x2 parts at the exact same point must give overlap 8.0 mm^2, got {overlap}"
+        );
     }
 }

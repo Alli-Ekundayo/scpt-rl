@@ -1,9 +1,12 @@
 """Common utility functions for SCPT-RL."""
 from __future__ import annotations
 
+import contextlib
+import random
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import yaml
 
 
@@ -16,6 +19,63 @@ def select_device():
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")
+
+
+def seed_everything(seed: int) -> None:
+    """Seed Python, NumPy, and PyTorch RNGs for reproducible runs."""
+    import torch
+
+    seed_int = int(seed)
+    random.seed(seed_int)
+    np.random.seed(seed_int)
+    torch.manual_seed(seed_int)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed_int)
+
+
+def configure_torch_backends(allow_tf32: bool = True) -> None:
+    """Enable TF32 matmul/cuDNN acceleration on Ampere+ CUDA GPUs when requested."""
+    import torch
+
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = bool(allow_tf32)
+        torch.backends.cudnn.allow_tf32 = bool(allow_tf32)
+    if allow_tf32 and hasattr(torch, "set_float32_matmul_precision"):
+        torch.set_float32_matmul_precision("high")
+
+
+def resolve_amp_dtype(device, precision: str | None = "auto"):
+    """Resolve config precision string ('auto', 'bf16', 'fp16', 'fp32') to a torch.dtype or None.
+
+    Autocast is only activated on CUDA devices; CPU/MPS run in fp32 to avoid
+    emulated-bf16 slowdowns or unsupported ops.
+    """
+    import torch
+
+    if precision is None:
+        return None
+    mode = str(precision).strip().lower()
+    if mode in ("fp32", "float32", "none", "off", "false"):
+        return None
+    if getattr(device, "type", str(device)) != "cuda" or not torch.cuda.is_available():
+        return None
+    if mode in ("auto", "bf16", "bfloat16"):
+        if torch.cuda.is_bf16_supported():
+            return torch.bfloat16
+        return None
+    if mode in ("fp16", "float16"):
+        return torch.float16
+    raise ValueError(f"Unsupported precision mode: {precision!r}")
+
+
+def get_autocast_context(device, precision: str | None = "auto"):
+    """Return an AMP autocast context manager (or nullcontext when running fp32)."""
+    import torch
+
+    amp_dtype = resolve_amp_dtype(device, precision)
+    if amp_dtype is None:
+        return contextlib.nullcontext()
+    return torch.amp.autocast(device_type=device.type, dtype=amp_dtype)
 
 
 def dict_to_ns(d: dict[str, Any]) -> SimpleNamespace:

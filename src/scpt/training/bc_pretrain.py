@@ -114,15 +114,17 @@ class BCDataset:
         grid_xy = torch.from_numpy(np.stack([xx.ravel(), yy.ravel()], axis=-1).astype(np.float32))
 
         # Simulate the episode step-by-step, extracting expert actions.
-        from scpt.model.gnn_encoder import build_node_features, placed_positions_xy
+        from scpt.model.gnn_encoder import build_graph_edges, build_node_features, placed_positions_xy
         from scpt.training.data import build_pair_features
-        from scpt.env.pcb_env import compute_action_mask
+        from scpt.env.pcb_env import compute_action_mask, encode_action, nearest_rotation_index
 
         # compute_action_mask reads design["placement"]["positions"]; give it
         # the progressive (partially placed) view below.
         min_spacing = float(getattr(self.cfg, "min_spacing_mm", 0.2))
+        n_rotations = max(1, int(getattr(self.cfg, "n_rotations", 1)))
         n_skipped = 0
         n_unmasked_expert = 0
+        edge_index = build_graph_edges(design)
 
         expert_positions = design.get("placement", {}).get("positions", [None] * len(components))
         progressive_positions: list[dict | None] = [None] * len(components)
@@ -142,7 +144,7 @@ class BCDataset:
             comp = components[comp_idx]
             ref_des = comp.get("ref_des", f"COMP_{comp_idx}")
 
-            # Expert position for this component.
+            # Expert position and orientation for this component.
             expert_pos = expert_positions[comp_idx]
             if expert_pos is None:
                 logger.debug("BC: %s/%s has no expert position; skipping", board_path_str, ref_des)
@@ -150,43 +152,48 @@ class BCDataset:
 
             expert_xy = expert_pos.get("position", [0.0, 0.0])
             ex, ey = float(expert_xy[0]), float(expert_xy[1])
+            expert_rot_deg = float(expert_pos.get("rotation_deg", 0.0))
+            expert_rot_idx = nearest_rotation_index(expert_rot_deg, n_rotations)
 
             # Find the grid cell closest to the expert position.
             cx = int((ex - bounds["x"]) / res)
             cy = int((ey - bounds["y"]) / res)
             cx = max(0, min(W - 1, cx))
             cy = max(0, min(H - 1, cy))
-            expert_action = cy * W + cx
+            expert_cell = cy * W + cx
+            expert_action = encode_action(cy, cx, expert_rot_idx, H, W)
 
-            # Same overlap/clearance/border mask as the RL env, plus exact
-            # occupancy of already-placed cells (guards out-of-bounds expert
-            # coords that clamp to the same border cell).
+            # Same rotation-aware overlap/clearance/border mask as the RL env,
+            # plus exact occupancy of already-placed cells across all rotations.
             try:
                 action_mask = torch.from_numpy(
-                    compute_action_mask(step_design, comp_idx, H, W, res, min_spacing)
+                    compute_action_mask(
+                        step_design, comp_idx, H, W, res, min_spacing, n_rotations=n_rotations
+                    )
                 )
             except Exception as exc:  # malformed fixture dicts in tests
                 logger.debug("BC: compute_action_mask failed (%s); using occupancy mask", exc)
-                action_mask = torch.ones(grid_cells)
+                action_mask = torch.ones(n_rotations * grid_cells)
             for cell_idx in placed_cells:
                 if 0 <= cell_idx < grid_cells:
-                    action_mask[cell_idx] = 0.0
+                    for r_idx in range(n_rotations):
+                        action_mask[r_idx * grid_cells + cell_idx] = 0.0
 
             # Skip if the expert cell is genuinely occupied by an earlier
             # component.  If it was only blocked by conservative grid rounding
             # (border margin / unrotated AABB / top-vs-bottom layer), keep the
-            # env mask everywhere else and allow the expert cell so dense boards
+            # env mask everywhere else and allow the expert action so dense boards
             # (e.g. Blixten) don't lose most of their BC supervision.
-            if expert_action in placed_cells:
+            if expert_cell in placed_cells:
                 n_skipped += 1
                 logger.debug(
                     "BC: %s/%s expert cell %d already occupied; skipping step",
-                    board_path_str, ref_des, expert_action,
+                    board_path_str, ref_des, expert_cell,
                 )
                 # Still advance the episode state.
                 progressive_positions[comp_idx] = expert_pos
                 placed_comp_indices.append(comp_idx)
-                placed_cells.add(expert_action)
+                placed_cells.add(expert_cell)
                 continue
             if action_mask[expert_action] < 0.5:
                 action_mask[expert_action] = 1.0
@@ -211,6 +218,7 @@ class BCDataset:
                 "active_idx": comp_idx,
                 "placed_indices": list(placed_comp_indices),
                 "node_features": node_features,
+                "edge_index": edge_index,
                 "z_star": z_star,
                 "Z_placed": Z_placed,
                 "F_pair": F_pair,
@@ -227,7 +235,7 @@ class BCDataset:
             })
             progressive_positions[comp_idx] = expert_pos
             placed_comp_indices.append(comp_idx)
-            placed_cells.add(expert_action)
+            placed_cells.add(expert_cell)
 
         if n_skipped or n_unmasked_expert:
             logger.info(
@@ -265,31 +273,20 @@ def bc_loss(
     Args:
         policy: SCPTPolicy instance.
         step: dict with keys obs, expert_action.
-        cfg: namespace (unused currently; reserved for future weighting).
+        cfg: namespace (reads optional ``precision`` for CUDA AMP autocast).
         encoder: optional HeteroPCBEncoder; when provided and `obs` contains
             `node_features`, computes live component embeddings with autograd.
 
     Returns:
-        Scalar cross-entropy loss.
+        Scalar float32 cross-entropy loss.
     """
+    from scpt.utils import get_autocast_context
+
     obs = step["obs"]
     device = next(policy.parameters()).device
+    precision = getattr(cfg, "precision", "fp32")
     expert_action = torch.tensor(step["expert_action"], dtype=torch.long, device=device)
 
-    if encoder is not None and obs.get("node_features") is not None:
-        from scpt.model.gnn_encoder import encode_node_features
-
-        _, z_star, Z_placed = encode_node_features(
-            obs["node_features"],
-            encoder,
-            obs["active_idx"],
-            obs["placed_indices"],
-        )
-        z_star = z_star.to(device=device)
-        Z_placed = Z_placed.to(device=device)
-    else:
-        z_star = obs["z_star"].to(device=device)
-        Z_placed = obs["Z_placed"].to(device=device)
     F_pair = obs["F_pair"].to(device=device)
     grid_xy = obs["grid_xy"].to(device=device)
     action_mask = obs["action_mask"].to(device=device)
@@ -297,8 +294,27 @@ def bc_loss(
     if placed_xy is not None:
         placed_xy = placed_xy.to(device=device)
 
-    logits = policy(z_star, Z_placed, F_pair, grid_xy, action_mask, placed_xy=placed_xy)
-    return torch.nn.functional.cross_entropy(logits.unsqueeze(0), expert_action.unsqueeze(0))
+    with get_autocast_context(device, precision):
+        if encoder is not None and obs.get("node_features") is not None:
+            from scpt.model.gnn_encoder import encode_node_features
+
+            _, z_star, Z_placed = encode_node_features(
+                obs["node_features"],
+                encoder,
+                obs["active_idx"],
+                obs["placed_indices"],
+                edge_index=obs.get("edge_index"),
+            )
+            z_star = z_star.to(device=device)
+            Z_placed = Z_placed.to(device=device)
+        else:
+            z_star = obs["z_star"].to(device=device)
+            Z_placed = obs["Z_placed"].to(device=device)
+
+        logits = policy(z_star, Z_placed, F_pair, grid_xy, action_mask, placed_xy=placed_xy)
+
+    # Always compute log-softmax / cross-entropy in fp32 for numerical stability.
+    return torch.nn.functional.cross_entropy(logits.float().unsqueeze(0), expert_action.unsqueeze(0))
 
 
 # ---------------------------------------------------------------------------
@@ -349,22 +365,29 @@ def bc_pretrain(
     optimizer = optim.Adam(params, lr=cfg.lr)
     policy.train()
     bc_batch_size = getattr(cfg, "bc_batch_size", 32)
-    
+    device = next(policy.parameters()).device
+    from scpt.utils import resolve_amp_dtype
+    amp_dtype = resolve_amp_dtype(device, getattr(cfg, "precision", "fp32"))
+    scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
+
     for epoch in range(cfg.epochs):
         epoch_loss = 0.0
         n = 0
         perm = torch.randperm(len(steps)).tolist()
-        
+
         for batch_start in range(0, len(perm), bc_batch_size):
             batch_indices = perm[batch_start:batch_start + bc_batch_size]
             optimizer.zero_grad()
-            batch_loss = torch.tensor(0.0, device=next(policy.parameters()).device)
+            batch_loss = torch.tensor(0.0, device=device)
             for i in batch_indices:
                 step = steps[i]
                 loss = bc_loss(policy, step, cfg, encoder=encoder)
-                (loss / len(batch_indices)).backward()
+                scaler.scale(loss / len(batch_indices)).backward()
                 batch_loss = batch_loss + loss.detach()
-            optimizer.step()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(params, max_norm=1.0)
+            scaler.step(optimizer)
+            scaler.update()
             epoch_loss += batch_loss.item()
             n += len(batch_indices)
         

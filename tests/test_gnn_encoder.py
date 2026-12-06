@@ -68,7 +68,7 @@ def test_build_features_shape():
     assert "component" in feats
     assert "pad" in feats
     assert "net" in feats
-    assert feats["component"].shape == (2, 6)
+    assert feats["component"].shape == (2, 8)
     assert feats["pad"].shape == (4, 4)
     assert feats["net"].shape == (2, 6)
 
@@ -76,9 +76,25 @@ def test_build_features_shape():
 def test_component_features_include_placed_flag():
     d = _make_design()
     feats = build_node_features(d)
-    # Component 0 is placed, component 1 is not
+    # Component 0 is placed at 0 deg (cos=1, sin=0), component 1 is unplaced (cos=0, sin=0)
     assert feats["component"][0, 0] == 1.0
+    assert abs(feats["component"][0, 6].item() - 1.0) < 1e-6
+    assert abs(feats["component"][0, 7].item() - 0.0) < 1e-6
     assert feats["component"][1, 0] == 0.0
+    assert feats["component"][1, 6].item() == 0.0
+    assert feats["component"][1, 7].item() == 0.0
+
+
+def test_component_and_pad_features_reflect_rotation():
+    d = _make_design()
+    d["placement"]["positions"][0]["rotation_deg"] = 90.0
+    feats = build_node_features(d)
+    # cos(90)=0, sin(90)=1
+    assert abs(feats["component"][0, 6].item() - 0.0) < 1e-5
+    assert abs(feats["component"][0, 7].item() - 1.0) < 1e-5
+    # Pad 0 of R1 had local_pos (-0.5, 0.0); rotated +90 deg -> (0.0, -0.5)
+    assert abs(feats["pad"][0, 0].item() - 0.0) < 1e-5
+    assert abs(feats["pad"][0, 1].item() - (-0.5)) < 1e-5
 
 
 def test_pad_features_include_local_pos():
@@ -103,7 +119,7 @@ def test_net_features_role_onehot():
 def test_empty_design():
     d = {"components": [], "nets": [], "placement": {"positions": []}}
     feats = build_node_features(d)
-    assert feats["component"].shape == (0, 6)
+    assert feats["component"].shape == (0, 8)
     assert feats["pad"].shape == (0, 4)
     assert feats["net"].shape == (0, 6)
 
@@ -113,7 +129,7 @@ def test_empty_design():
 # ---------------------------------------------------------------------------
 
 def test_encoder_output_shapes():
-    enc = HeteroPCBEncoder(node_dims={"component": 6, "pad": 4, "net": 6}, hidden=32)
+    enc = HeteroPCBEncoder(node_dims={"component": 8, "pad": 4, "net": 6}, hidden=32)
     feats = build_node_features(_make_design())
     out = enc(feats)
     assert out["component"].shape == (2, 32)
@@ -173,7 +189,7 @@ def test_hash_float_is_deterministic():
 def test_encoder_output_norm_is_bounded_and_legacy_loads():
     """Output LayerNorm keeps ||z|| bounded O(sqrt(d)) and loads legacy checkpoints."""
     torch.manual_seed(0)
-    enc = HeteroPCBEncoder(node_dims={"component": 6, "pad": 4, "net": 6}, hidden=32)
+    enc = HeteroPCBEncoder(node_dims={"component": 8, "pad": 4, "net": 6}, hidden=32)
     # Artificially scale linear weights by 100x — LayerNorm must still keep RMS ~1.
     with torch.no_grad():
         enc.projections["component"][2].weight.mul_(100.0)
@@ -181,7 +197,51 @@ def test_encoder_output_norm_is_bounded_and_legacy_loads():
     rms = out.pow(2).mean(dim=-1).sqrt()
     assert torch.allclose(rms, torch.ones_like(rms), atol=1e-2)
 
-    # Simulate legacy checkpoint without `.3.weight` / `.3.bias` LayerNorm keys.
-    legacy_sd = {k: v for k, v in enc.state_dict().items() if ".3." not in k}
-    enc2 = HeteroPCBEncoder(node_dims={"component": 6, "pad": 4, "net": 6}, hidden=32)
+    # Simulate legacy checkpoint without `.3.` LayerNorm keys, with 6-dim component
+    # projection, and without `mp_layers.*` keys.
+    legacy_sd = {
+        k: v for k, v in enc.state_dict().items()
+        if ".3." not in k and not k.startswith("mp_layers.")
+    }
+    legacy_sd["projections.component.0.weight"] = legacy_sd["projections.component.0.weight"][:, :6].clone()
+    enc2 = HeteroPCBEncoder(node_dims={"component": 8, "pad": 4, "net": 6}, hidden=32)
     enc2.load_state_dict(legacy_sd, strict=True)
+
+
+def test_encoder_message_passing_propagates_across_pad_and_net_graph():
+    """With edge_index, net/neighbor features must influence component embeddings
+    and gradients must flow into component, pad, net projections, and mp_layers."""
+    from scpt.model.gnn_encoder import build_graph_edges, encode_design
+
+    torch.manual_seed(42)
+    enc = HeteroPCBEncoder(hidden=32, n_mp_layers=2)
+    d1 = _make_design()
+    d2 = _make_design()
+    # Change R1's placed position (comp 0); C1 (comp 1) shares net N1 with R1.
+    d2["placement"]["positions"][0]["position"] = [9.0, 9.0]
+
+    edges = build_graph_edges(d1)
+    assert edges["pad_to_comp"].tolist() == [0, 0, 1, 1]
+    assert edges["pad_to_net"].shape == (4, 2)
+
+    z1, _, _ = encode_design(d1, enc, active_idx=1, placed_indices=[0])
+    z2, _, _ = encode_design(d2, enc, active_idx=1, placed_indices=[0])
+    # Through 2 layers of Component <-> Pad <-> Net message passing, moving R1
+    # must change C1's embedding even though C1's own raw features are identical!
+    assert not torch.allclose(z1[1], z2[1], atol=1e-5), (
+        "Component 1 embedding did not change when connected neighbor moved"
+    )
+
+    # Gradients from z_comp must flow into pad, net, and mp_layers parameters.
+    enc.zero_grad()
+    z1.sum().backward()
+    for node_type in ("component", "pad", "net"):
+        has_grad = any(
+            p.grad is not None and p.grad.abs().sum().item() > 0
+            for p in enc.projections[node_type].parameters()
+        )
+        assert has_grad, f"No gradient reached projections[{node_type}]"
+    assert any(
+        p.grad is not None and p.grad.abs().sum().item() > 0
+        for p in enc.mp_layers.parameters()
+    ), "No gradient reached mp_layers"

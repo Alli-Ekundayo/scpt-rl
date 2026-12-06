@@ -6,6 +6,10 @@
 # Usage:
 #   python scripts/train.py --config configs/smoke.yaml --no-wandb
 
+seed: 42
+precision: auto
+allow_tf32: true
+
 wandb_project: scpt-rl-smoke
 wandb_run_name: smoke
 
@@ -15,21 +19,30 @@ env:
     - dataset/base_raw/PModBoard.kicad_pcb
   grid_resolution_mm: 1.0
   min_spacing_mm: 0.2
+  n_rotations: 4
   expert_cut_cost: 1.0
-  infeasible_penalty: 100.0
+  infeasible_penalty: 15.0
 
 model:
   d: 32                       # tiny hidden dim for fast CPU tests
   pair_dim: 4                 # minimal pair feature dim
   n_heads: 2
   n_layers: 1
+  gnn_layers: 1
+  max_query_tokens: 4096
 
 bc:
   board_paths:
     - dataset/base_raw/bistable_oscillator_with_555_timer_and_ldo_2lyr_setup_00.kicad_pcb
     - dataset/base_raw/PModBoard.kicad_pcb
+  val_board_paths:
+    - dataset/base_raw/tc_logger_max232.kicad_pcb
   epochs: 2
   lr: 1.0e-3
+
+eval:
+  board_paths:
+    - dataset/base_raw/tc_logger_max232.kicad_pcb
 
 ppo:
   n_outer_iters: 5
@@ -46,12 +59,18 @@ ppo:
 
   constraint_names:
     - c_hpwl
+    - c_clearance
 
   constraint_budgets:
-    c_hpwl: 999.0             # very loose budget for smoke tests
+    c_hpwl: 0.50              # normalized per-step HPWL / board_diag budget
+    c_clearance: 0.002
 
-  dual_alpha: 1.0
+  dual_alpha:
+    c_hpwl: 0.05
+    c_clearance: 1.0
   dual_ema_decay: 0.9
+  dual_max_lambda: 5.0
 
+  eval_interval: 5
   checkpoint_interval: 5
   log_interval: 1

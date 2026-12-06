@@ -151,3 +151,44 @@ def test_mask_forbids_board_edge_placements():
     assert (cols < env.W - a_half_w).all(), (
         f"Legal cell(s) within {a_half_w} cols of right edge."
     )
+
+
+def test_env_with_4_rotations_applies_rotation_and_emits_episode_metrics():
+    """n_rotations=4 expands action space 4x, writes rotation_deg, normalizes c_hpwl,
+    and attaches completed-episode metrics including zero true overlap."""
+    board = Path(__file__).parent.parent / "dataset" / "base_raw" / "PModBoard.kicad_pcb"
+    if not board.exists():
+        board = FIXTURE
+    cfg = EnvConfig(grid_resolution_mm=0.5, min_spacing_mm=0.2, n_rotations=4)
+    env = PcbPlacementEnv(board, cfg=cfg)
+    obs, _ = env.reset(seed=42)
+
+    n_cells = env.H * env.W
+    assert env.action_space.n == 4 * n_cells
+    assert obs["action_mask"].shape == (4 * n_cells,)
+
+    # Pick a legal action specifically from rotation slice 1 (90 deg).
+    rot1_legal = (obs["action_mask"][n_cells : 2 * n_cells] > 0.5).nonzero()[0]
+    assert len(rot1_legal) > 0
+    action_90 = int(n_cells + rot1_legal[0])
+    active_first = env.current_active_index()
+    obs, reward, terminated, truncated, info = env.step(action_90)
+    assert env.state.design["placement"]["positions"][active_first]["rotation_deg"] == 90.0
+    assert "c_hpwl" in info["costs"]
+
+    # Finish the episode using legal actions and check episode_metrics.
+    rng = np.random.default_rng(7)
+    done = terminated or truncated
+    while not done:
+        legal = np.flatnonzero(obs["action_mask"] > 0.5)
+        assert len(legal) > 0
+        obs, reward, terminated, truncated, info = env.step(int(rng.choice(legal)))
+        done = terminated or truncated
+
+    assert "episode_metrics" in info
+    em = info["episode_metrics"]
+    assert em["infeasible"] is False
+    assert em["final_overlap_mm2"] == 0.0, f"Minkowski mask should prevent overlap, got {em['final_overlap_mm2']}"
+    assert em["final_hpwl_mm"] >= 0.0
+    assert em["expert_hpwl_mm"] >= 0.0
+    assert em["placed_fraction"] == 1.0

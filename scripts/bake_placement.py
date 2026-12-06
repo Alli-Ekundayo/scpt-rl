@@ -215,15 +215,16 @@ def _run_policy_rollout(
     ckpt_path: str,
     config_path: str,
     grid_resolution_mm: float,
-) -> dict[str, tuple[float, float]]:
+) -> tuple[dict[str, tuple[float, float]], dict[str, float]]:
     """Run one greedy rollout of the trained policy.
 
-    Returns a dict mapping ref_des → (x_mm, y_mm) for every placed component.
+    Returns ``(ref_to_xy, ref_to_rot)`` mapping ref_des -> (x_mm, y_mm) and
+    ref_des -> rotation_deg for every placed component.
     """
     import torch
     from scpt.utils import load_cfg
-    from scpt.env.pcb_env import PcbPlacementEnv, EnvConfig
-    from scpt.model.gnn_encoder import HeteroPCBEncoder, encode_design, placed_positions_xy
+    from scpt.env.pcb_env import EnvConfig, PcbPlacementEnv, decode_action
+    from scpt.model.gnn_encoder import DEFAULT_NODE_DIMS, HeteroPCBEncoder, encode_design, placed_positions_xy
     from scpt.model.scpt_transformer import SCPTPolicy
     from scpt.training.data import build_pair_features
 
@@ -235,16 +236,33 @@ def _run_policy_rollout(
     model_heads  = ckpt_cfg.get("model", {}).get("n_heads",  cfg.model.n_heads)
     model_layers = ckpt_cfg.get("model", {}).get("n_layers", cfg.model.n_layers)
 
+    policy_state = ckpt["policy_state"]
+    n_rotations = (
+        int(policy_state["logit_head.weight"].shape[0])
+        if "logit_head.weight" in policy_state
+        else int(ckpt_cfg.get("env", {}).get("n_rotations", getattr(cfg.env, "n_rotations", 1)))
+    )
+    enc_sd = ckpt.get("encoder_state")
+    if enc_sd:
+        mp_indices = {
+            int(k.split(".")[1])
+            for k in enc_sd
+            if k.startswith("mp_layers.") and len(k.split(".")) > 2 and k.split(".")[1].isdigit()
+        }
+        gnn_layers = (max(mp_indices) + 1) if mp_indices else 0
+    else:
+        gnn_layers = int(ckpt_cfg.get("model", {}).get("gnn_layers", getattr(cfg.model, "gnn_layers", 2)))
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     encoder = HeteroPCBEncoder(
-        node_dims={"component": 6, "pad": 4, "net": 6}, hidden=model_d
+        node_dims=DEFAULT_NODE_DIMS, hidden=model_d, n_mp_layers=gnn_layers
     ).to(device)
     policy = SCPTPolicy(
-        d=model_d, pair_dim=model_pair, n_heads=model_heads, n_layers=model_layers
+        d=model_d, pair_dim=model_pair, n_heads=model_heads,
+        n_layers=model_layers, n_rotations=n_rotations,
     ).to(device)
-    if "encoder_state" in ckpt and ckpt["encoder_state"] is not None:
-        encoder.load_state_dict(ckpt["encoder_state"])
-    policy_state = ckpt["policy_state"]
+    if enc_sd is not None:
+        encoder.load_state_dict(enc_sd)
     if "empty_context" in policy_state and "empty_context_k" not in policy_state:
         old_ec = policy_state.pop("empty_context")
         policy_state["empty_context_k"] = old_ec.clone()
@@ -256,11 +274,13 @@ def _run_policy_rollout(
     env_cfg = EnvConfig(
         grid_resolution_mm=grid_resolution_mm,
         min_spacing_mm=cfg.env.min_spacing_mm,
+        n_rotations=n_rotations,
     )
     env = PcbPlacementEnv(board_path, env_cfg)
     obs, _ = env.reset()
     done    = False
     placements: dict[str, tuple[float, float]] = {}
+    rotations: dict[str, float] = {}
 
     with torch.no_grad():
         while not done:
@@ -286,37 +306,39 @@ def _run_policy_rollout(
             logits    = policy(z_star.to(device), Z_placed.to(device), F, grid_xy, act_mask, placed_xy=placed_xy)
             action    = int(logits.argmax().item())
 
-            # ── Grid cell → mm (same formula as pcb_env.py step()) ──────────
+            # ── Flat action → (mm, rot_deg) matching pcb_env.py step() ──────
             bounds = design["board"]["bounds"]
-            cell_x = action % env.W
-            cell_y = action // env.W
+            cell_y, cell_x, _, rot_deg = decode_action(action, env.H, env.W, n_rotations)
             x = bounds["x"] + (cell_x + 0.5) * grid_resolution_mm
             y = bounds["y"] + (cell_y + 0.5) * grid_resolution_mm
             ref = design["components"][active_idx]["ref_des"]
             placements[ref] = (x, y)
-            log.info("  %-10s → cell (%d,%d) = (%.3f, %.3f) mm", ref, cell_x, cell_y, x, y)
+            rotations[ref] = rot_deg
+            log.info("  %-10s → cell (%d,%d) rot=%.0f° = (%.3f, %.3f) mm", ref, cell_x, cell_y, rot_deg, x, y)
 
             obs, _, terminated, truncated, _ = env.step(action)
             done = terminated or truncated
 
     log.info("Policy rollout complete — placed %d components", len(placements))
-    return placements
+    return placements, rotations
 
 
 # ---------------------------------------------------------------------------
 # Expert placement passthrough
 # ---------------------------------------------------------------------------
 
-def _extract_expert_placement(design: dict) -> dict[str, tuple[float, float]]:
-    """Read the original expert positions from the IR JSON for passthrough mode."""
+def _extract_expert_placement(design: dict) -> tuple[dict[str, tuple[float, float]], dict[str, float]]:
+    """Read the original expert positions and rotations from the IR JSON."""
     placements: dict[str, tuple[float, float]] = {}
+    rotations: dict[str, float] = {}
     for idx, pos in enumerate(design["placement"]["positions"]):
         if pos is None:
             continue
         ref  = design["components"][idx]["ref_des"]
         x, y = pos["position"]
         placements[ref] = (float(x), float(y))
-    return placements
+        rotations[ref] = float(pos.get("rotation_deg", 0.0))
+    return placements, rotations
 
 
 def _patch_via_pcbnew(
@@ -424,12 +446,12 @@ def main(argv: list[str] | None = None) -> None:
         if not args.config:
             parser.error("--config is required when --checkpoint is given")
         log.info("Running policy greedy rollout from checkpoint: %s", args.checkpoint)
-        ref_to_xy = _run_policy_rollout(
+        ref_to_xy, ref_to_rot = _run_policy_rollout(
             board_path, args.checkpoint, args.config, args.grid_resolution_mm
         )
     else:
         log.info("No checkpoint supplied — using expert (original) placement as passthrough")
-        ref_to_xy = _extract_expert_placement(design)
+        ref_to_xy, ref_to_rot = _extract_expert_placement(design)
 
     log.info(
         "Resolved placements for %d / %d components", len(ref_to_xy), n_comp
@@ -438,7 +460,7 @@ def main(argv: list[str] | None = None) -> None:
     # ── 3. Apply placements: pcbnew first, fallback to s-expression patcher ──
     patched_by_pcbnew = False
     try:
-        n_patched = _patch_via_pcbnew(board_path, str(out_path), ref_to_xy)
+        n_patched = _patch_via_pcbnew(board_path, str(out_path), ref_to_xy, ref_to_rot=ref_to_rot)
         log.info("Successfully baked placement via pcbnew Python API (%d footprints)", n_patched)
         patched_by_pcbnew = True
     except Exception as exc:
@@ -448,7 +470,7 @@ def main(argv: list[str] | None = None) -> None:
         with open(board_path, "r", encoding="utf-8") as f:
             pcb_text = f.read()
 
-        patched, n_patched = _patch_footprint_at(pcb_text, ref_to_xy)
+        patched, n_patched = _patch_footprint_at(pcb_text, ref_to_xy, ref_to_rot=ref_to_rot)
         log.info("Patched %d footprint (at …) tokens via s-expression rewriting", n_patched)
 
         with open(out_path, "w", encoding="utf-8") as f:

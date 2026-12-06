@@ -332,7 +332,7 @@ def test_encoder_receives_gradients_during_ppo_update():
     from scpt.model.gnn_encoder import HeteroPCBEncoder
 
     torch.manual_seed(0)
-    encoder = HeteroPCBEncoder({"component": 6, "pad": 4, "net": 6}, hidden=32)
+    encoder = HeteroPCBEncoder(hidden=32)
     policy = _make_policy()
     vh = _make_value_heads()
     cfg = _default_cfg(lr=1e-2, epochs=2, minibatch_size=2)
@@ -491,7 +491,7 @@ def test_critic_warmup_freezes_policy_encoder_and_dual():
     from scpt.model.gnn_encoder import HeteroPCBEncoder
 
     torch.manual_seed(0)
-    encoder = HeteroPCBEncoder({"component": 6, "pad": 4, "net": 6}, hidden=32)
+    encoder = HeteroPCBEncoder(hidden=32)
     policy = _make_policy()
     vh = _make_value_heads(constraint_names=["c_clearance"])
     cfg = _default_cfg(
@@ -548,3 +548,95 @@ def test_kl_to_bc_anchor_tracks_divergence_and_is_finite():
     assert diag["kl_to_bc"] >= 0.0
     assert math.isfinite(diag["entropy"])
     assert diag["entropy"] > 0.0
+    assert "completed_episodes" in diag
+    assert len(diag["completed_episodes"]) == len(diag["episode_returns"])
+
+
+def test_ppo_update_propagates_gradients_through_gnn_message_passing():
+    """During PPO update, pad/net projections and mp_layers must all receive gradients."""
+    from scpt.model.gnn_encoder import HeteroPCBEncoder
+
+    torch.manual_seed(0)
+    encoder = HeteroPCBEncoder(hidden=32, n_mp_layers=2)
+    policy = _make_policy()
+    vh = _make_value_heads()
+    cfg = _default_cfg(lr=1e-2, epochs=2, minibatch_size=2)
+    trainer = PPOEALTrainer(policy, vh, cfg, encoder=encoder)
+
+    class _DesignEnv:
+        def __init__(self):
+            self._step = 0
+            self._design = {
+                "board": {"bounds": {"x": 0.0, "y": 0.0, "w": 10.0, "h": 10.0}},
+                "components": [
+                    {
+                        "ref_des": "R1",
+                        "footprint": {
+                            "courtyard": {"points": [[-1, -1], [1, -1], [1, 1], [-1, 1]]},
+                            "pads": [{"local_pos": [0.0, 0.0], "net_name": "N1", "electrical_proxy_confidence": 1.0}],
+                        },
+                    },
+                    {
+                        "ref_des": "R2",
+                        "footprint": {
+                            "courtyard": {"points": [[-1, -1], [1, -1], [1, 1], [-1, 1]]},
+                            "pads": [{"local_pos": [0.0, 0.0], "net_name": "N1", "electrical_proxy_confidence": 1.0}],
+                        },
+                    },
+                ],
+                "nets": [{"name": "N1", "role": "signal", "pads": [[0, 0], [1, 0]]}],
+                "placement": {"positions": [None, None], "placement_order": [0, 1]},
+            }
+
+        def _obs(self):
+            return {
+                "grid_xy": torch.randn(16, 2),
+                "action_mask": torch.ones(16),
+                "placed_comp_indices": torch.zeros(10, dtype=torch.int64),
+            }
+
+        def reset(self):
+            self._step = 0
+            self._design["placement"]["positions"] = [None, None]
+            return self._obs(), {}
+
+        def current_design(self):
+            return self._design
+
+        def current_active_index(self):
+            return self._step if self._step < 2 else None
+
+        def current_placed_indices(self):
+            return list(range(self._step))
+
+        def step(self, action):
+            self._design["placement"]["positions"][self._step] = {
+                "component_idx": self._step,
+                "position": [2.0 + self._step * 3.0, 5.0],
+                "rotation_deg": 0.0,
+            }
+            self._step += 1
+            done = self._step >= 2
+            info = {"costs": {"c_hpwl": 0.4}}
+            if done:
+                info["episode_metrics"] = {
+                    "final_hpwl_mm": 12.0,
+                    "expert_hpwl_mm": 10.0,
+                    "hpwl_ratio": 1.2,
+                    "final_overlap_mm2": 0.0,
+                    "infeasible": False,
+                }
+            return self._obs(), -0.5, done, False, info
+
+    pad_before = [p.detach().clone() for p in encoder.projections["pad"].parameters()]
+    net_before = [p.detach().clone() for p in encoder.projections["net"].parameters()]
+    mp_before = [p.detach().clone() for p in encoder.mp_layers.parameters()]
+
+    diag = trainer.update(_DesignEnv(), n_steps=4)
+    assert len(diag["completed_episodes"]) == 2
+    assert diag["completed_episodes"][0]["final_hpwl_mm"] == 12.0
+    assert diag["completed_episodes"][0]["final_overlap_mm2"] == 0.0
+
+    assert any(not torch.allclose(b, a) for b, a in zip(pad_before, encoder.projections["pad"].parameters()))
+    assert any(not torch.allclose(b, a) for b, a in zip(net_before, encoder.projections["net"].parameters()))
+    assert any(not torch.allclose(b, a) for b, a in zip(mp_before, encoder.mp_layers.parameters()))

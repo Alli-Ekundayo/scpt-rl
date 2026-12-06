@@ -1,33 +1,47 @@
 """SCPT-RL evaluation script.
 
-Evaluates a trained checkpoint against a set of KiCad board files and reports:
-  - Mean episode reward
-  - Constraint violations (phi_c per constraint)
-  - Lambda (dual variable) values at checkpoint time
-  - BC eval loss (how far the policy drifted from the expert)
-  - Per-board statistics (components placed, reward, costs)
+Evaluates a trained checkpoint against held-out (or specified) KiCad boards and reports:
+  - Per-board expert HPWL, greedy/stochastic HPWL, HPWL / expert ratio
+  - Per-board true component overlap (mm², min_spacing=0) vs expert overlap
+  - Feasibility (terminated normally vs infeasible)
+  - Aggregate geometric-mean HPWL ratio and composite selection score
+  - Optional uniform random-legal baseline (--random-episodes)
+  - BC eval loss vs uniform-random baseline
+  - Optional post-placement routing with pcb_router (--route)
 
 Usage::
 
-    python scripts/eval.py --checkpoint runs/scpt-rl/checkpoints/iter_001000.pt \\
-                           --config configs/default.yaml \\
-                           --boards path/to/board.kicad_pcb [...]
+    python scripts/eval.py --checkpoint runs/scpt-rl/checkpoints/best.pt \\
+                           --config configs/default.yaml
 
-    # Output as JSON:
-    python scripts/eval.py --checkpoint ... --output results.json
+    # Evaluate on held-out + training boards with random baseline:
+    python scripts/eval.py --checkpoint ... --config configs/default.yaml \\
+                           --split all --random-episodes 5 --output results.json
 """
 from __future__ import annotations
 
 import argparse
 import json
 import logging
+import math
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import torch
 
-from scpt.utils import load_cfg as _load_cfg, select_device as _select_device
+from scpt.training.eval_utils import (
+    evaluate_episode,
+    evaluate_random_baseline,
+    prepare_eval_obs,
+    select_action,
+)
+from scpt.utils import (
+    configure_torch_backends,
+    load_cfg as _load_cfg,
+    seed_everything,
+    select_device as _select_device,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -44,9 +58,9 @@ logger = logging.getLogger("scpt.eval")
 def _build_and_load(ckpt_path: str, cfg: SimpleNamespace):
     """Construct models and load weights from checkpoint.
 
-    Returns (encoder, policy, value_heads, lambdas, constraint_names, model_d, model_pair_dim).
+    Returns (encoder, policy, value_heads, lambdas, constraint_names, model_d, model_pair_dim, n_rotations).
     """
-    from scpt.model.gnn_encoder import HeteroPCBEncoder
+    from scpt.model.gnn_encoder import DEFAULT_NODE_DIMS, HeteroPCBEncoder
     from scpt.model.scpt_transformer import SCPTPolicy
     from scpt.model.value_heads import ValueHeads
 
@@ -59,135 +73,71 @@ def _build_and_load(ckpt_path: str, cfg: SimpleNamespace):
         model_pair_dim = ckpt_cfg_dict.get("model", {}).get("pair_dim", cfg.model.pair_dim)
         model_n_heads = ckpt_cfg_dict.get("model", {}).get("n_heads", cfg.model.n_heads)
         model_n_layers = ckpt_cfg_dict.get("model", {}).get("n_layers", cfg.model.n_layers)
+        model_gnn_layers = ckpt_cfg_dict.get("model", {}).get("gnn_layers", getattr(cfg.model, "gnn_layers", 2))
+        max_query_tokens = ckpt_cfg_dict.get("model", {}).get(
+            "max_query_tokens", getattr(cfg.model, "max_query_tokens", 65536)
+        )
+        n_rotations = max(1, int(ckpt_cfg_dict.get("env", {}).get("n_rotations", getattr(cfg.env, "n_rotations", 1))))
         constraint_names = ckpt_cfg_dict.get("ppo", {}).get("constraint_names", list(cfg.ppo.constraint_names))
     else:
         model_d = cfg.model.d
         model_pair_dim = cfg.model.pair_dim
         model_n_heads = cfg.model.n_heads
         model_n_layers = cfg.model.n_layers
+        model_gnn_layers = int(getattr(cfg.model, "gnn_layers", 2))
+        max_query_tokens = getattr(cfg.model, "max_query_tokens", 65536)
+        n_rotations = max(1, int(getattr(cfg.env, "n_rotations", 1)))
         constraint_names = list(cfg.ppo.constraint_names)
+
+    # Infer n_rotations from logit_head shape when loading legacy checkpoints.
+    pol_sd = ckpt.get("policy_state", {})
+    if "logit_head.weight" in pol_sd:
+        n_rotations = int(pol_sd["logit_head.weight"].shape[0])
+
+    # Infer encoder MP layers from checkpoint keys if absent in cfg.
+    enc_sd = ckpt.get("encoder_state", {})
+    if enc_sd:
+        mp_indices = {
+            int(k.split(".")[1])
+            for k in enc_sd
+            if k.startswith("mp_layers.") and len(k.split(".")) > 2 and k.split(".")[1].isdigit()
+        }
+        model_gnn_layers = (max(mp_indices) + 1) if mp_indices else 0
 
     device = _select_device()
     encoder = HeteroPCBEncoder(
-        node_dims={"component": 6, "pad": 4, "net": 6},
+        node_dims=DEFAULT_NODE_DIMS,
         hidden=model_d,
+        n_mp_layers=model_gnn_layers,
     ).to(device)
-    policy = SCPTPolicy(d=model_d, pair_dim=model_pair_dim, n_heads=model_n_heads, n_layers=model_n_layers).to(device)
+    policy = SCPTPolicy(
+        d=model_d,
+        pair_dim=model_pair_dim,
+        n_heads=model_n_heads,
+        n_layers=model_n_layers,
+        max_query_tokens=max_query_tokens,
+        n_rotations=n_rotations,
+    ).to(device)
     value_heads = ValueHeads(d=model_d, constraint_names=constraint_names).to(device)
 
-    if "encoder_state" in ckpt:
-        encoder.load_state_dict(ckpt["encoder_state"])
-    policy.load_state_dict(ckpt["policy_state"])
+    if enc_sd:
+        encoder.load_state_dict(enc_sd)
+    policy.load_state_dict(pol_sd)
     value_heads.load_state_dict(ckpt["value_heads_state"])
 
     lambdas = ckpt.get("lambdas", {})
     outer_iter = ckpt.get("outer_iter", "?")
-    logger.info("Loaded checkpoint (outer_iter=%s)", outer_iter)
-    return encoder, policy, value_heads, lambdas, constraint_names, model_d, model_pair_dim
-
-
-# ---------------------------------------------------------------------------
-# Rollout evaluation
-# ---------------------------------------------------------------------------
-
-def _prepare_obs(env, obs: dict, encoder, d: int, pair_dim: int) -> dict:
-    from scpt.model.gnn_encoder import encode_design, placed_positions_xy
-    from scpt.training.data import build_pair_features
-
-    device = next(encoder.parameters()).device
-    prepared = {
-        "grid_xy": torch.as_tensor(obs["grid_xy"], dtype=torch.float32, device=device),
-        "action_mask": torch.as_tensor(obs["action_mask"], dtype=torch.float32, device=device),
-    }
-    design = env.current_design() if hasattr(env, "current_design") else None
-    if design is None:
-        prepared["z_star"] = torch.zeros(d, device=device)
-        prepared["Z_placed"] = torch.zeros(0, d, device=device)
-        prepared["F_pair"] = torch.zeros(0, pair_dim, device=device)
-        prepared["placed_xy"] = torch.zeros(0, 2, device=device)
-        return prepared
-
-    active_idx = env.current_active_index() if hasattr(env, "current_active_index") else None
-    placed_indices = list(env.current_placed_indices()) if hasattr(env, "current_placed_indices") else []
-    if active_idx is None:
-        prepared["z_star"] = torch.zeros(d, device=device)
-        prepared["Z_placed"] = torch.zeros(0, d, device=device)
-        prepared["F_pair"] = torch.zeros(0, pair_dim, device=device)
-        prepared["placed_xy"] = torch.zeros(0, 2, device=device)
-        return prepared
-
-    _, z_star, Z_placed = encode_design(design, encoder, active_idx, placed_indices)
-    pair_features = build_pair_features(design, active_idx, placed_indices)
-    if pair_features.shape[-1] != pair_dim:
-        F_pair = torch.zeros(len(placed_indices), pair_dim, device=device)
-        if pair_features.numel() > 0:
-            cols = min(pair_dim, pair_features.shape[-1])
-            F_pair[:, :cols] = pair_features[:, :cols].to(device)
-    else:
-        F_pair = pair_features.to(device)
-
-    prepared["z_star"] = z_star.to(device)
-    prepared["Z_placed"] = Z_placed.to(device)
-    prepared["F_pair"] = F_pair
-    prepared["placed_xy"] = placed_positions_xy(design, placed_indices).to(device)
-    return prepared
-
-
-
-@torch.no_grad()
-def _sample_action(policy, obs: dict, stochastic: bool = False) -> int:
-    """Sample action from the policy (greedy argmax or categorical sample)."""
-    logits = policy(
-        obs["z_star"],
-        obs["Z_placed"],
-        obs["F_pair"],
-        obs["grid_xy"],
-        obs["action_mask"],
-        placed_xy=obs.get("placed_xy"),
+    logger.info(
+        "Loaded checkpoint (outer_iter=%s, n_rotations=%d, gnn_layers=%d)",
+        outer_iter, n_rotations, model_gnn_layers,
     )
-    if torch.isneginf(logits).all():
-        logits = torch.zeros_like(logits)
-    if stochastic:
-        dist = torch.distributions.Categorical(logits=logits)
-        return int(dist.sample().item())
-    return int(logits.argmax().item())
+    return encoder, policy, value_heads, lambdas, constraint_names, model_d, model_pair_dim, n_rotations
 
 
-def eval_episode(
-    policy,
-    encoder,
-    env,
-    d: int,
-    pair_dim: int,
-    stochastic: bool = False,
-) -> dict[str, Any]:
-    """Run one full episode under greedy or stochastic rollout. Returns per-episode stats."""
-    obs, _ = env.reset()
-    obs = _prepare_obs(env, obs, encoder, d, pair_dim)
-    done = False
-    total_reward = 0.0
-    total_costs: dict[str, float] = {}
-    steps = 0
-    info: dict[str, Any] = {}
-
-    while not done:
-        action = _sample_action(policy, obs, stochastic=stochastic)
-        obs, reward, terminated, truncated, info = env.step(action)
-        obs = _prepare_obs(env, obs, encoder, d, pair_dim)
-        done = terminated or truncated
-        total_reward += float(reward)
-        steps += 1
-        for k, v in info.get("costs", {}).items():
-            total_costs[k] = total_costs.get(k, 0.0) + float(v)
-
-    return {
-        "reward": total_reward,
-        "mean_step_reward": total_reward / max(steps, 1),
-        "steps": steps,
-        "costs": total_costs,
-        "terminated_normally": not info.get("infeasible", False),
-        "stochastic": stochastic,
-    }
+# Backward-compatible aliases.
+_prepare_obs = prepare_eval_obs
+_sample_action = select_action
+eval_episode = evaluate_episode
 
 
 def eval_bc_details(
@@ -196,7 +146,9 @@ def eval_bc_details(
     cfg: SimpleNamespace,
     model_d: int,
     model_pair_dim: int,
+    n_rotations: int = 1,
     encoder=None,
+    precision: str = "auto",
 ) -> tuple[float | None, float | None]:
     """Compute (BC eval loss, uniform-random baseline) under expert supervision."""
     try:
@@ -205,10 +157,12 @@ def eval_bc_details(
         bc_cfg = SimpleNamespace(
             grid_resolution_mm=cfg.env.grid_resolution_mm,
             min_spacing_mm=cfg.env.min_spacing_mm,
+            n_rotations=n_rotations,
             d=model_d,
             pair_dim=model_pair_dim,
             epochs=1,
             lr=1e-3,
+            precision=precision,
         )
         dataset = BCDataset(board_paths=board_paths, cfg=bc_cfg)
         if len(dataset) == 0:
@@ -227,13 +181,38 @@ def eval_bc(
     model_pair_dim: int,
     encoder=None,
 ) -> float | None:
-    """Compute BC eval loss under expert supervision (teacher forcing).
-
-    Note: BC loss measures distance from expert actions along expert trajectories,
-    which differs from the reward/costs obtained during autonomous rollouts.
-    """
     loss, _ = eval_bc_details(policy, board_paths, cfg, model_d, model_pair_dim, encoder=encoder)
     return loss
+
+
+def _resolve_board_paths(args, cfg: SimpleNamespace) -> list[str]:
+    if args.boards:
+        return list(args.boards)
+    eval_boards = (
+        list(cfg.eval.board_paths)
+        if hasattr(cfg, "eval") and hasattr(cfg.eval, "board_paths") and cfg.eval.board_paths
+        else []
+    )
+    train_boards = list(getattr(cfg.env, "board_paths", []))
+    if args.split == "eval":
+        return eval_boards if eval_boards else train_boards
+    if args.split == "train":
+        return train_boards
+    # "all": unique union preserving order (train first, then held-out).
+    seen: set[str] = set()
+    merged: list[str] = []
+    for p in train_boards + eval_boards:
+        if p not in seen:
+            seen.add(p)
+            merged.append(p)
+    return merged
+
+
+def _gmean(vals: list[float]) -> float | None:
+    pos = [max(v, 1e-6) for v in vals if v is not None and math.isfinite(v)]
+    if not pos:
+        return None
+    return math.exp(sum(math.log(v) for v in pos) / len(pos))
 
 
 # ---------------------------------------------------------------------------
@@ -246,10 +225,20 @@ def main(argv: list[str] | None = None) -> dict:
     parser.add_argument("--config", required=True, help="Path to YAML config file")
     parser.add_argument(
         "--boards", nargs="+", action="extend", default=[], metavar="PATH",
-        help="KiCad .kicad_pcb board paths to evaluate on (defaults to env.board_paths in config)",
+        help="Explicit KiCad .kicad_pcb board paths (overrides --split)",
     )
+    parser.add_argument(
+        "--split", choices=["eval", "train", "all"], default="eval",
+        help="Board split from config when --boards is omitted (default: eval = held-out boards)",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for stochastic/random rollouts")
+    parser.add_argument("--precision", default="auto", choices=["auto", "bf16", "fp16", "fp32"])
     parser.add_argument("--output", default=None, help="Write JSON results to this path")
     parser.add_argument("--n-episodes", type=int, default=2, help="Stochastic (or single-mode) episodes per board")
+    parser.add_argument(
+        "--random-episodes", type=int, default=0,
+        help="Optional random-legal baseline episodes per board (default: 0 = off)",
+    )
     parser.add_argument(
         "--mode", choices=["both", "greedy", "stochastic"], default="both",
         help="Evaluation rollout mode (default: both greedy + stochastic)",
@@ -259,21 +248,26 @@ def main(argv: list[str] | None = None) -> dict:
     parser.add_argument("--route-grid-scale", type=int, default=2, help="Router grid resolution scale (default: 2)")
     args = parser.parse_args(argv)
 
+    seed_everything(args.seed)
+    configure_torch_backends(allow_tf32=True)
     cfg = _load_cfg(args.config)
-    board_paths = list(args.boards) if args.boards else list(getattr(cfg.env, "board_paths", []))
+    board_paths = _resolve_board_paths(args, cfg)
 
-    encoder, policy, value_heads, ckpt_lambdas, constraint_names, model_d, model_pair_dim = _build_and_load(args.checkpoint, cfg)
+    (
+        encoder, policy, value_heads, ckpt_lambdas,
+        constraint_names, model_d, model_pair_dim, n_rotations,
+    ) = _build_and_load(args.checkpoint, cfg)
     policy.eval()
     value_heads.eval()
     encoder.eval()
 
-    d = model_d
-    pair_dim = model_pair_dim
-
     # BC eval loss + uniform-random baseline.
     bc_loss, bc_uniform = None, None
     if board_paths:
-        bc_loss, bc_uniform = eval_bc_details(policy, board_paths, cfg, model_d, model_pair_dim, encoder=encoder)
+        bc_loss, bc_uniform = eval_bc_details(
+            policy, board_paths, cfg, model_d, model_pair_dim,
+            n_rotations=n_rotations, encoder=encoder, precision=args.precision,
+        )
         if bc_loss is not None:
             logger.info("BC eval loss: %.4f (uniform baseline %.4f)", bc_loss, bc_uniform or float("nan"))
 
@@ -282,22 +276,25 @@ def main(argv: list[str] | None = None) -> dict:
     all_rewards: list[float] = []
     all_step_rewards: list[float] = []
     all_costs: dict[str, list[float]] = {}
+    all_hpwl_ratios: list[float] = []
+    all_overlaps: list[float] = []
+    all_infeasible: list[float] = []
     stoch_all_rewards: list[float] = []
     stoch_all_step_rewards: list[float] = []
     stoch_all_costs: dict[str, list[float]] = {}
 
     run_greedy = args.mode in ("both", "greedy")
     run_stoch = args.mode in ("both", "stochastic")
-    # Env transitions are deterministic, so 1 greedy episode suffices in "both" mode.
     n_greedy = 1 if args.mode == "both" else args.n_episodes
     n_stoch = args.n_episodes if run_stoch else 0
 
     if board_paths:
         try:
-            from scpt.env.pcb_env import PcbPlacementEnv, EnvConfig
+            from scpt.env.pcb_env import EnvConfig, PcbPlacementEnv
             env_cfg = EnvConfig(
                 grid_resolution_mm=cfg.env.grid_resolution_mm,
                 min_spacing_mm=cfg.env.min_spacing_mm,
+                n_rotations=n_rotations,
                 infeasible_penalty=getattr(cfg.env, "infeasible_penalty", 15.0),
                 spread_shaping_weight=getattr(cfg.env, "spread_shaping_weight", 0.1),
             )
@@ -305,6 +302,10 @@ def main(argv: list[str] | None = None) -> dict:
                 board_ep_rewards: list[float] = []
                 board_ep_step_rewards: list[float] = []
                 board_ep_costs: dict[str, list[float]] = {}
+                board_hpwls: list[float] = []
+                board_ratios: list[float] = []
+                board_overlaps: list[float] = []
+                board_infeas: list[float] = []
                 board_stoch_rewards: list[float] = []
                 board_stoch_step_rewards: list[float] = []
                 board_stoch_costs: dict[str, list[float]] = {}
@@ -312,23 +313,43 @@ def main(argv: list[str] | None = None) -> dict:
                     env = PcbPlacementEnv(board_path, env_cfg)
                     if run_greedy:
                         for ep_idx in range(n_greedy):
-                            ep = eval_episode(policy, encoder, env, d, pair_dim, stochastic=False)
+                            ep = evaluate_episode(
+                                policy, encoder, env, model_d, model_pair_dim,
+                                stochastic=False, precision=args.precision,
+                            )
                             board_ep_rewards.append(ep["reward"])
                             board_ep_step_rewards.append(ep["mean_step_reward"])
+                            if ep["final_hpwl_mm"] is not None:
+                                board_hpwls.append(ep["final_hpwl_mm"])
+                            if ep["hpwl_ratio"] is not None:
+                                board_ratios.append(ep["hpwl_ratio"])
+                                all_hpwl_ratios.append(ep["hpwl_ratio"])
+                            if ep["final_overlap_mm2"] is not None:
+                                board_overlaps.append(ep["final_overlap_mm2"])
+                                all_overlaps.append(ep["final_overlap_mm2"])
+                            inf_v = 1.0 if ep["infeasible"] else 0.0
+                            board_infeas.append(inf_v)
+                            all_infeasible.append(inf_v)
                             for k, v in ep["costs"].items():
                                 board_ep_costs.setdefault(k, []).append(v)
                                 all_costs.setdefault(k, []).append(v)
                             all_rewards.append(ep["reward"])
                             all_step_rewards.append(ep["mean_step_reward"])
+                            hr_s = f"{ep['hpwl_ratio']:.2f}x" if ep["hpwl_ratio"] is not None else "n/a"
+                            ov_s = f"{ep['final_overlap_mm2']:.2f}mm²" if ep["final_overlap_mm2"] is not None else "n/a"
                             logger.info(
-                                "  %s [greedy ep%d]: return=%.3f step_r=%.3f steps=%d%s",
+                                "  %s [greedy ep%d]: return=%.3f  hpwl=%.1fmm (%s exp)  overlap=%s (exp %.1fmm²)  steps=%d%s",
                                 Path(board_path).name, ep_idx,
-                                ep["reward"], ep["mean_step_reward"], ep["steps"],
+                                ep["reward"], ep["final_hpwl_mm"] or 0.0, hr_s,
+                                ov_s, env.expert_overlap_mm2, ep["steps"],
                                 "" if ep["terminated_normally"] else " [INFEASIBLE]",
                             )
                     if run_stoch:
                         for ep_idx in range(n_stoch):
-                            ep = eval_episode(policy, encoder, env, d, pair_dim, stochastic=True)
+                            ep = evaluate_episode(
+                                policy, encoder, env, model_d, model_pair_dim,
+                                stochastic=True, precision=args.precision,
+                            )
                             board_stoch_rewards.append(ep["reward"])
                             board_stoch_step_rewards.append(ep["mean_step_reward"])
                             for k, v in ep["costs"].items():
@@ -339,15 +360,28 @@ def main(argv: list[str] | None = None) -> dict:
                             if not run_greedy:
                                 board_ep_rewards.append(ep["reward"])
                                 board_ep_step_rewards.append(ep["mean_step_reward"])
+                                if ep["final_hpwl_mm"] is not None:
+                                    board_hpwls.append(ep["final_hpwl_mm"])
+                                if ep["hpwl_ratio"] is not None:
+                                    board_ratios.append(ep["hpwl_ratio"])
+                                    all_hpwl_ratios.append(ep["hpwl_ratio"])
+                                if ep["final_overlap_mm2"] is not None:
+                                    board_overlaps.append(ep["final_overlap_mm2"])
+                                    all_overlaps.append(ep["final_overlap_mm2"])
+                                inf_v = 1.0 if ep["infeasible"] else 0.0
+                                board_infeas.append(inf_v)
+                                all_infeasible.append(inf_v)
                                 for k, v in ep["costs"].items():
                                     board_ep_costs.setdefault(k, []).append(v)
                                     all_costs.setdefault(k, []).append(v)
                                 all_rewards.append(ep["reward"])
                                 all_step_rewards.append(ep["mean_step_reward"])
+                            hr_s = f"{ep['hpwl_ratio']:.2f}x" if ep["hpwl_ratio"] is not None else "n/a"
+                            ov_s = f"{ep['final_overlap_mm2']:.2f}mm²" if ep["final_overlap_mm2"] is not None else "n/a"
                             logger.info(
-                                "  %s [stoch  ep%d]: return=%.3f step_r=%.3f steps=%d%s",
+                                "  %s [stoch  ep%d]: return=%.3f  hpwl=%.1fmm (%s exp)  overlap=%s  steps=%d%s",
                                 Path(board_path).name, ep_idx,
-                                ep["reward"], ep["mean_step_reward"], ep["steps"],
+                                ep["reward"], ep["final_hpwl_mm"] or 0.0, hr_s, ov_s, ep["steps"],
                                 "" if ep["terminated_normally"] else " [INFEASIBLE]",
                             )
 
@@ -356,8 +390,18 @@ def main(argv: list[str] | None = None) -> dict:
                         "mean_reward": sum(board_ep_rewards) / len(board_ep_rewards),
                         "mean_step_reward": sum(board_ep_step_rewards) / len(board_ep_step_rewards),
                         "n_episodes": len(board_ep_rewards),
+                        "expert_hpwl_mm": env.expert_hpwl_mm,
+                        "expert_overlap_mm2": env.expert_overlap_mm2,
+                        "final_hpwl_mm": (sum(board_hpwls) / len(board_hpwls)) if board_hpwls else None,
+                        "hpwl_ratio": (sum(board_ratios) / len(board_ratios)) if board_ratios else None,
+                        "final_overlap_mm2": (sum(board_overlaps) / len(board_overlaps)) if board_overlaps else None,
+                        "infeasible_rate": (sum(board_infeas) / len(board_infeas)) if board_infeas else 0.0,
                         "mean_costs": {k: sum(v) / len(v) for k, v in board_ep_costs.items()},
                     }
+                    if args.random_episodes > 0:
+                        board_entry["random_baseline"] = evaluate_random_baseline(
+                            env, n_episodes=args.random_episodes, seed=args.seed
+                        )
                     if run_stoch:
                         board_entry["stochastic"] = {
                             "mean_reward": sum(board_stoch_rewards) / len(board_stoch_rewards),
@@ -402,11 +446,17 @@ def main(argv: list[str] | None = None) -> dict:
     # Aggregate.
     results: dict[str, Any] = {
         "checkpoint": args.checkpoint,
+        "split": args.split if not args.boards else "custom",
         "mode": args.mode,
+        "seed": args.seed,
+        "n_rotations": n_rotations,
         "n_boards": len(board_paths),
         "n_episodes_total": len(all_rewards),
         "mean_reward": sum(all_rewards) / len(all_rewards) if all_rewards else None,
         "mean_step_reward": sum(all_step_rewards) / len(all_step_rewards) if all_step_rewards else None,
+        "hpwl_ratio_gmean": _gmean(all_hpwl_ratios),
+        "mean_overlap_mm2": (sum(all_overlaps) / len(all_overlaps)) if all_overlaps else None,
+        "infeasible_rate": (sum(all_infeasible) / len(all_infeasible)) if all_infeasible else None,
         "bc_eval_loss": bc_loss,
         "bc_uniform_baseline": bc_uniform,
         "checkpoint_lambdas": ckpt_lambdas,
@@ -435,31 +485,47 @@ def main(argv: list[str] | None = None) -> dict:
 
 
 def _print_summary(results: dict) -> None:
-    print("\n" + "=" * 60)
+    print("\n" + "=" * 72)
     print("SCPT-RL Evaluation Summary")
-    print("=" * 60)
-    print(f"  Checkpoint   : {results['checkpoint']}")
-    print(f"  Boards       : {results['n_boards']}  (mode={results.get('mode', 'greedy')})")
+    print("=" * 72)
+    print(f"  Checkpoint    : {results['checkpoint']}")
+    print(f"  Boards        : {results['n_boards']}  (split={results.get('split')}, mode={results.get('mode')}, R={results.get('n_rotations', 1)})")
     if results["mean_reward"] is not None:
         step_str = (
             f"  | step={results['mean_step_reward']:.4f}"
             if results.get("mean_step_reward") is not None else ""
         )
-        print(f"  Greedy return: {results['mean_reward']:.4f}{step_str}  (n={results['n_episodes_total']})")
+        print(f"  Greedy return : {results['mean_reward']:.4f}{step_str}  (n={results['n_episodes_total']})")
+    if results.get("hpwl_ratio_gmean") is not None:
+        print(
+            f"  HPWL/expert   : {results['hpwl_ratio_gmean']:.3f}x (gmean)  | "
+            f"overlap={results['mean_overlap_mm2']:.2f} mm²  | "
+            f"infeasible={100.0 * (results.get('infeasible_rate') or 0.0):.1f}%"
+        )
     if results.get("stochastic"):
         st = results["stochastic"]
         print(
-            f"  Stoch return : {st['mean_reward']:.4f}  | step={st['mean_step_reward']:.4f}"
+            f"  Stoch return  : {st['mean_reward']:.4f}  | step={st['mean_step_reward']:.4f}"
             f"  (n={st['n_episodes_total']})"
         )
     if results["bc_eval_loss"] is not None:
         base = results.get("bc_uniform_baseline")
         base_str = f"  (uniform baseline={base:.4f})" if base is not None else ""
-        print(f"  BC eval loss : {results['bc_eval_loss']:.4f}{base_str}")
-    if results["mean_costs"]:
-        print("  Mean costs (greedy):")
-        for k, v in results["mean_costs"].items():
-            print(f"    {k}: {v:.4f}")
+        print(f"  BC eval loss  : {results['bc_eval_loss']:.4f}{base_str}")
+    if results.get("per_board"):
+        print("  Per-board (greedy):")
+        for b in results["per_board"]:
+            if "error" in b:
+                print(f"    {Path(b['board']).name:35s} | ERROR: {b['error']}")
+                continue
+            hr = f"{b['hpwl_ratio']:.2f}x" if b.get("hpwl_ratio") is not None else "n/a"
+            ov = f"{b['final_overlap_mm2']:.2f}" if b.get("final_overlap_mm2") is not None else "n/a"
+            rb = b.get("random_baseline")
+            rb_s = f" | rand={rb['mean_hpwl_ratio']:.2f}x" if (rb and rb.get("mean_hpwl_ratio")) else ""
+            print(
+                f"    {Path(b['board']).name:35s} | HPWL={b.get('final_hpwl_mm') or 0:6.1f}mm ({hr:6s})"
+                f" | ov={ov:>6s}mm² (exp {b.get('expert_overlap_mm2') or 0:4.1f}){rb_s}"
+            )
     if results["checkpoint_lambdas"]:
         print("  Lambdas (at checkpoint):")
         for k, v in results["checkpoint_lambdas"].items():
@@ -476,7 +542,7 @@ def _print_summary(results: dict) -> None:
                     f"WL: {rs.get('wirelength_mm', 0.0):6.1f}mm | Vias: {rs.get('num_vias', 0):3d} | "
                     f"Time: {rs.get('route_time_s', 0.0):.2f}s"
                 )
-    print("=" * 60 + "\n")
+    print("=" * 72 + "\n")
 
 
 if __name__ == "__main__":

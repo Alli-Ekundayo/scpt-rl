@@ -254,4 +254,38 @@ def test_forward_chunking_equivalence_with_placed_xy_and_kv_mask():
             assert torch.allclose(p_u.grad, p_c.grad, atol=1e-4)
 
 
+def test_forward_4_rotations_shape_masking_and_chunking():
+    """SCPTPolicy(n_rotations=4) produces (4*L,) logits, masks per-rotation, and chunks identically."""
+    torch.manual_seed(17)
+    pol_u = SCPTPolicy(d=32, pair_dim=14, n_heads=4, n_layers=1, max_query_tokens=None, n_rotations=4)
+    pol_c = SCPTPolicy(d=32, pair_dim=14, n_heads=4, n_layers=1, max_query_tokens=32, n_rotations=4)
+    pol_c.load_state_dict(pol_u.state_dict())
+
+    B, L, P = 2, 48, 3
+    z_star = torch.randn(B, 32)
+    Z_placed = torch.randn(B, P, 32)
+    F_pair = torch.randn(B, P, 14)
+    grid_xy = torch.randn(B, L, 2) * 20.0
+    placed_xy = torch.randn(B, P, 2) * 20.0
+    mask = torch.ones(B, 4 * L)
+    # Mask cell 0 ONLY for rotation 0, keep rotations 1..3 legal.
+    mask[:, 0] = 0.0
+    mask[:, L + 5] = 0.0
+
+    lu = pol_u(z_star, Z_placed, F_pair, grid_xy, mask, placed_xy=placed_xy)
+    lc = pol_c(z_star, Z_placed, F_pair, grid_xy, mask, placed_xy=placed_xy)
+    assert lu.shape == (B, 4 * L)
+    assert torch.isneginf(lu[:, 0]).all()
+    assert torch.isfinite(lu[:, L]).all()  # same cell 0 at rotation 1 is legal
+    assert torch.isneginf(lu[:, L + 5]).all()
+
+    valid = mask > 0.5
+    assert torch.allclose(lu[valid], lc[valid], atol=1e-5)
+
+    # Single-sample unbatched path too.
+    l_single = pol_u(z_star[0], Z_placed[0], F_pair[0], grid_xy[0], mask[0], placed_xy=placed_xy[0])
+    assert l_single.shape == (4 * L,)
+    assert torch.allclose(l_single[valid[0]], lu[0][valid[0]], atol=1e-5)
+
+
 

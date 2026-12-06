@@ -120,26 +120,49 @@ pub fn clearance_cost(d: &PcbDesign, min_spacing: f64) -> f64 {
 /// Axis-aligned bounding box of a placed component's courtyard after
 /// expansion by `min_spacing/2` on each side. Returns
 /// `(min_x, min_y, max_x, max_y)`.
+///
+/// If the footprint has no explicit courtyard polygon, falls back to its
+/// rotated pad centers expanded by 0.25 mm (0.5 mm pad size), or a 1×1 mm box
+/// when there are no pads either.
 fn courtyard_aabb(
     d: &PcbDesign,
     comp_idx: usize,
     placement: &Placement,
     min_spacing: f64,
 ) -> (f64, f64, f64, f64) {
-    let courtyard = &d.components[comp_idx].footprint.courtyard;
-    // Transform each courtyard point to world space (rotate + translate).
+    let fp = &d.components[comp_idx].footprint;
+    let courtyard = &fp.courtyard;
+    // Transform each local point to world space (rotate + translate).
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    for v in &courtyard.points {
-        let w = rotate(*v, placement.rotation_deg);
-        let wx = w.0 + placement.position.0;
-        let wy = w.1 + placement.position.1;
-        if wx < min_x { min_x = wx; }
-        if wx > max_x { max_x = wx; }
-        if wy < min_y { min_y = wy; }
-        if wy > max_y { max_y = wy; }
+    if !courtyard.points.is_empty() {
+        for v in &courtyard.points {
+            let w = rotate(*v, placement.rotation_deg);
+            let wx = w.0 + placement.position.0;
+            let wy = w.1 + placement.position.1;
+            if wx < min_x { min_x = wx; }
+            if wx > max_x { max_x = wx; }
+            if wy < min_y { min_y = wy; }
+            if wy > max_y { max_y = wy; }
+        }
+    } else if !fp.pads.is_empty() {
+        const PAD_HALF_FALLBACK: f64 = 0.25;
+        for pad in &fp.pads {
+            let w = rotate(pad.local_pos, placement.rotation_deg);
+            let wx = w.0 + placement.position.0;
+            let wy = w.1 + placement.position.1;
+            if wx - PAD_HALF_FALLBACK < min_x { min_x = wx - PAD_HALF_FALLBACK; }
+            if wx + PAD_HALF_FALLBACK > max_x { max_x = wx + PAD_HALF_FALLBACK; }
+            if wy - PAD_HALF_FALLBACK < min_y { min_y = wy - PAD_HALF_FALLBACK; }
+            if wy + PAD_HALF_FALLBACK > max_y { max_y = wy + PAD_HALF_FALLBACK; }
+        }
+    } else {
+        min_x = placement.position.0 - 0.5;
+        max_x = placement.position.0 + 0.5;
+        min_y = placement.position.1 - 0.5;
+        max_y = placement.position.1 + 0.5;
     }
     let half = min_spacing / 2.0;
     (min_x - half, min_y - half, max_x + half, max_y + half)
@@ -517,6 +540,19 @@ mod tests {
         });
         let c = clearance_cost(&d, 0.0);
         assert!(c > 0.0, "expected positive clearance cost, got {c}");
+    }
+
+    #[test]
+    fn test_clearance_positive_when_same_point_without_courtyard() {
+        let mut d = design_with_two_placed_components();
+        // Clear explicit courtyards — pad-bbox fallback must still detect overlap.
+        d.components[0].footprint.courtyard.points.clear();
+        d.components[1].footprint.courtyard.points.clear();
+        d.placement.positions[1] = Some(Placement {
+            component_idx: 1, position: Vec2(10.0, 10.0), rotation_deg: 0.0, bottom_layer: false,
+        });
+        let c = clearance_cost(&d, 0.0);
+        assert!(c > 0.0, "parts at the same point without courtyards must still give cost > 0, got {c}");
     }
 
     #[test]

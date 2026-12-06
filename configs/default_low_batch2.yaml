@@ -1,5 +1,8 @@
-# SCPT-RL configuration with reduced mini-batch size
-# This reduces GPU memory usage during PPO update by decreasing the mini-batch size
+# SCPT-RL long-run low-memory configuration (minibatch_size=16, 3000 iters)
+
+seed: 42
+precision: auto
+allow_tf32: true
 
 wandb_project: scpt-rl
 wandb_run_name: null
@@ -13,16 +16,20 @@ env:
     - dataset/base_raw/Blixten.kicad_pcb
     - dataset/base_raw/voltage_datalogger_adc0.kicad_pcb
 
-  grid_resolution_mm: 0.5     # grid cell size in mm
-  min_spacing_mm: 0.2         # DRC clearance threshold for the cost function
-  expert_cut_cost: 1.0        # baseline partition-cut cost (b_partition = 1.15×)
-  infeasible_penalty: 15.0    # penalty added when no legal cell remains
+  grid_resolution_mm: 0.5
+  min_spacing_mm: 0.2
+  n_rotations: 4
+  expert_cut_cost: 1.0
+  infeasible_penalty: 15.0
+  spread_shaping_weight: 0.1
 
 model:
-  d: 256                      # hidden dimension (policy + value heads)
-  pair_dim: 14                # live-pair feature dimension per placed component
-  n_heads: 8                  # number of cross-attention heads
-  n_layers: 4                 # number of cross-attention layers
+  d: 256
+  pair_dim: 14
+  n_heads: 8
+  n_layers: 4
+  gnn_layers: 2
+  max_query_tokens: 16384
 
 bc:
   board_paths:
@@ -30,44 +37,56 @@ bc:
     - dataset/base_raw/PModBoard.kicad_pcb
     - dataset/base_raw/tc_logger_mcu.kicad_pcb
     - dataset/base_raw/voltage_datalogger_adc0.kicad_pcb
+  val_board_paths:
+    - dataset/base_raw/tc_logger_max232.kicad_pcb
+    - dataset/base_raw/tc_logger_max31856.kicad_pcb
+    - dataset/base_raw/tc_logger_silabs.kicad_pcb
+    - dataset/base_raw/voltage_datalogger_adc2.kicad_pcb
+    - dataset/base_raw/voltage_datalogger_afe.kicad_pcb
+  epochs: 20
+  lr: 3.0e-4
 
-  epochs: 20                  # passes over the full BC dataset
-  lr: 3.0e-4                  # Adam learning rate for BC
+eval:
+  board_paths:
+    - dataset/base_raw/tc_logger_max232.kicad_pcb
+    - dataset/base_raw/tc_logger_max31856.kicad_pcb
+    - dataset/base_raw/tc_logger_silabs.kicad_pcb
+    - dataset/base_raw/voltage_datalogger_adc2.kicad_pcb
+    - dataset/base_raw/voltage_datalogger_afe.kicad_pcb
+    - dataset/base_raw/Driverino-Shield.kicad_pcb
+    - dataset/base_raw/gw.kicad_pcb
 
 ppo:
-  n_outer_iters: 3000         # number of (collect → update) outer iterations
-  n_steps_per_iter: 128       # environment steps collected per outer iter
+  n_outer_iters: 3000
+  n_steps_per_iter: 128
 
-  # PPO core
-  clip_eps: 0.2               # PPO clipping epsilon
-  gamma: 0.99                 # discount factor
-  gae_lambda: 0.95            # GAE lambda
-  lr: 5.0e-5                  # conservative policy/encoder LR after BC
-  critic_lr: 3.0e-4           # reward critic LR
-  constraint_critic_lr: 1.0e-4 # constraint critic LR
-  critic_warmup_iters: 12     # critic-only warmup iterations before policy updates
-  kl_coef: 0.05               # KL(pi || pi_BC) anchor weight
-  epochs: 4                   # PPO epochs per outer iteration
-  minibatch_size: 16          # Reduced from 64 to 16
+  clip_eps: 0.2
+  gamma: 0.99
+  gae_lambda: 0.95
+  lr: 5.0e-5
+  critic_lr: 3.0e-4
+  constraint_critic_lr: 1.0e-4
+  critic_warmup_iters: 12
+  kl_coef: 0.05
+  epochs: 4
+  minibatch_size: 16
 
-  # Augmented Lagrangian
-  sigma: 1.0                  # AL quadratic penalty coefficient
+  sigma: 1.0
 
-  # Constraints — extend this list to add new constraint heads.
   constraint_names:
     - c_hpwl
     - c_clearance
-    # - c_partition             # deferred until pcb_parser exposes partition-cut
 
   constraint_budgets:
-    c_hpwl: 500.0             # allowed HPWL cost per episode (mm · net-count)
-    c_clearance: 0.002          # per-step overlap/board-area budget (>0: λ can relax once satisfied)
-    # c_partition: 1.15       # ≤ 1.15× the expert partition-cut cost
+    c_hpwl: 0.35
+    c_clearance: 0.002
 
-  # Dual ascent
-  dual_alpha: 1.0            # λ ascent step; phi=j_c-b is O(1e-2), so alpha~1
-  dual_ema_decay: 0.9         # EMA smoothing for φ_c before dual update
+  dual_alpha:
+    c_hpwl: 0.05
+    c_clearance: 1.0
+  dual_ema_decay: 0.9
+  dual_max_lambda: 5.0
 
-  # Checkpointing + logging
-  checkpoint_interval: 100    # save checkpoint every N outer iters
-  log_interval: 10            # log to stdout every N outer iters
+  eval_interval: 50
+  checkpoint_interval: 100
+  log_interval: 10

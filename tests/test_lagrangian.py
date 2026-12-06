@@ -73,3 +73,22 @@ def test_lambdas_property_is_snapshot():
     # Mutating the snapshot shouldn't affect the updater's state.
     snap1["a"] = 999.0
     assert upd.lambdas["a"] != 999.0
+
+
+def test_per_constraint_dict_alpha_and_max_lambda_cap():
+    """MomentumDualUpdater accepts per-constraint alpha dict and enforces max_lambda."""
+    upd = MomentumDualUpdater(
+        ["c_hpwl", "c_clearance"],
+        alpha={"c_hpwl": 0.05, "c_clearance": 1.0},
+        ema_decay=0.0,
+        max_lambda=2.0,
+    )
+    out = upd.update({"c_hpwl": 1.0, "c_clearance": 1.0})
+    assert abs(out["c_hpwl"] - 0.05) < 1e-9
+    assert abs(out["c_clearance"] - 1.0) < 1e-9
+
+    # Repeated violations must clamp at max_lambda=2.0.
+    for _ in range(10):
+        out = upd.update({"c_hpwl": 1.0, "c_clearance": 1.0})
+    assert out["c_clearance"] == 2.0
+    assert out["c_hpwl"] <= 2.0

@@ -1,26 +1,8 @@
-# Inherit from default.yaml and override minibatch size
-# We use a Python-like syntax for clarity, but YAML doesn't support inheritance natively.
-# Instead, we copy the entire content and change the minibatch size.
-# Alternatively, we can use a tool like yq to merge, but for simplicity, we'll copy.
+# SCPT-RL low-memory configuration (minibatch_size=16)
 
-# Actually, let's just write a new config that overrides the minibatch size.
-# We'll use the << merge operator if the YAML parser supports it, but to be safe, we'll copy.
-
-# First, let's copy the default config and then change the minibatch size.
-# We'll read the default config and write a new one with the change.
-
-# But note: we are in a terminal and can use command line. However, we are in the assistant.
-# We'll write the entire config with the change.
-
-# Since we already have the default config in mind, we can write it out.
-
-# However, to avoid mistakes, let's use the existing file and just change the one line.
-
-# We'll do: read the file, replace the minibatch_size line, and write to a new file.
-
-# But we are in the assistant and can only use the tools we have. Let's do it with a bash command in the next step.
-
-# For now, we'll output the content we want.
+seed: 42
+precision: auto
+allow_tf32: true
 
 wandb_project: scpt-rl
 wandb_run_name: null
@@ -36,14 +18,18 @@ env:
 
   grid_resolution_mm: 0.5
   min_spacing_mm: 0.2
+  n_rotations: 4
   expert_cut_cost: 1.0
   infeasible_penalty: 15.0
+  spread_shaping_weight: 0.1
 
 model:
   d: 256
   pair_dim: 14
   n_heads: 8
   n_layers: 4
+  gnn_layers: 2
+  max_query_tokens: 16384
 
 bc:
   board_paths:
@@ -53,13 +39,24 @@ bc:
     - dataset/base_raw/voltage_datalogger_adc0.kicad_pcb
     - dataset/base_raw/ATMEGA328_Motor_Board.kicad_pcb
     - dataset/base_raw/Blixten.kicad_pcb
-    - dataset/base_raw/Driverino-Shield.kicad_pcb
-    # boatcontrol is a 535mm x 308mm motherboard with 659,120 grid cells and 683 components.
-    # Excluded from BC pretrain to prevent massive cross-entropy compute per epoch.
-    # - dataset/base_raw/boatcontrol.kicad_pcb
-
+  val_board_paths:
+    - dataset/base_raw/tc_logger_max232.kicad_pcb
+    - dataset/base_raw/tc_logger_max31856.kicad_pcb
+    - dataset/base_raw/tc_logger_silabs.kicad_pcb
+    - dataset/base_raw/voltage_datalogger_adc2.kicad_pcb
+    - dataset/base_raw/voltage_datalogger_afe.kicad_pcb
   epochs: 20
   lr: 3.0e-4
+
+eval:
+  board_paths:
+    - dataset/base_raw/tc_logger_max232.kicad_pcb
+    - dataset/base_raw/tc_logger_max31856.kicad_pcb
+    - dataset/base_raw/tc_logger_silabs.kicad_pcb
+    - dataset/base_raw/voltage_datalogger_adc2.kicad_pcb
+    - dataset/base_raw/voltage_datalogger_afe.kicad_pcb
+    - dataset/base_raw/Driverino-Shield.kicad_pcb
+    - dataset/base_raw/gw.kicad_pcb
 
 ppo:
   n_outer_iters: 1000
@@ -68,30 +65,30 @@ ppo:
   clip_eps: 0.2
   gamma: 0.99
   gae_lambda: 0.95
-  # Conservative policy/encoder LR after BC warm-start; faster reward critic LR
-  # so ValueHeads converges without disrupting the pretrained policy.
   lr: 5.0e-5
   critic_lr: 3.0e-4
   constraint_critic_lr: 1.0e-4
-  # Fit ValueHeads for 2 passes over the 6 boards before unfreezing policy/dual.
   critic_warmup_iters: 12
-  # KL(pi || pi_BC) anchor keeps PPO tethered to the BC prior while refining.
   kl_coef: 0.05
   epochs: 4
-  minibatch_size: 16  # Reduced to 16 for low memory footprint
+  minibatch_size: 16
 
   sigma: 1.0
 
   constraint_names:
+    - c_hpwl
     - c_clearance
-    # - c_partition             # deferred until pcb_parser exposes partition-cut
 
   constraint_budgets:
+    c_hpwl: 0.35
     c_clearance: 0.002
-    # c_partition: 1.15
 
-  dual_alpha: 1.0
+  dual_alpha:
+    c_hpwl: 0.05
+    c_clearance: 1.0
   dual_ema_decay: 0.9
+  dual_max_lambda: 5.0
 
+  eval_interval: 50
   checkpoint_interval: 100
   log_interval: 10

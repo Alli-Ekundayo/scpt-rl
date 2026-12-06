@@ -188,16 +188,58 @@ def test_bc_dataset_builds_real_pair_features_and_trains_encoder():
     assert steps[1]["obs"]["F_pair"].abs().sum().item() > 0.0
     assert "node_features" in steps[0]["obs"]
 
-    encoder = HeteroPCBEncoder({"component": 6, "pad": 4, "net": 6}, hidden=D)
+    encoder = HeteroPCBEncoder(hidden=D)
     policy = _make_policy()
     enc_before = [p.detach().clone() for p in encoder.projections["component"].parameters()]
+    pad_before = [p.detach().clone() for p in encoder.projections["pad"].parameters()]
+    net_before = [p.detach().clone() for p in encoder.projections["net"].parameters()]
 
     initial_loss = eval_bc_loss(policy, dataset, cfg, encoder=encoder)
     bc_pretrain(policy, dataset, cfg, encoder=encoder)
     final_loss = eval_bc_loss(policy, dataset, cfg, encoder=encoder)
 
     enc_after = [p.detach().clone() for p in encoder.projections["component"].parameters()]
+    pad_after = [p.detach().clone() for p in encoder.projections["pad"].parameters()]
+    net_after = [p.detach().clone() for p in encoder.projections["net"].parameters()]
     assert any(not torch.allclose(b, a) for b, a in zip(enc_before, enc_after)), (
-        "HeteroPCBEncoder weights did not update during BC pretraining"
+        "HeteroPCBEncoder component weights did not update during BC pretraining"
+    )
+    assert any(not torch.allclose(b, a) for b, a in zip(pad_before, pad_after)), (
+        "HeteroPCBEncoder pad weights did not update via message passing during BC"
+    )
+    assert any(not torch.allclose(b, a) for b, a in zip(net_before, net_after)), (
+        "HeteroPCBEncoder net weights did not update via message passing during BC"
     )
     assert final_loss < initial_loss
+
+
+def test_bc_pretrain_with_4_rotations_supervises_expert_orientations():
+    """BCDataset + bc_pretrain with n_rotations=4 encodes expert rotations and reduces loss."""
+    from scpt.env.pcb_env import decode_action
+    from scpt.model.gnn_encoder import HeteroPCBEncoder
+
+    torch.manual_seed(0)
+    design = _small_design(n_comps=3)
+    # Set local courtyards and distinct expert orientations: 0, 90, 270 deg.
+    for i, deg in enumerate([0.0, 90.0, 270.0]):
+        design["components"][i]["footprint"]["courtyard"]["points"] = [
+            [-0.4, -0.2], [0.4, -0.2], [0.4, 0.2], [-0.4, 0.2]
+        ]
+        design["placement"]["positions"][i]["rotation_deg"] = deg
+
+    cfg = _cfg(epochs=15, lr=5e-3, n_rotations=4)
+    dataset = BCDataset(board_paths=[design], cfg=cfg)
+    steps = dataset.all_steps()
+    assert len(steps) == 3
+
+    H = W = 10
+    decoded_rots = [decode_action(s["expert_action"], H, W, 4)[3] for s in steps]
+    assert decoded_rots == [0.0, 90.0, 270.0]
+    assert steps[0]["obs"]["action_mask"].shape == (4 * H * W,)
+
+    encoder = HeteroPCBEncoder(hidden=D, n_mp_layers=1)
+    policy = SCPTPolicy(d=D, pair_dim=PAIR_DIM, n_heads=2, n_layers=1, n_rotations=4)
+    init_loss = eval_bc_loss(policy, dataset, cfg, encoder=encoder)
+    bc_pretrain(policy, dataset, cfg, encoder=encoder)
+    final_loss = eval_bc_loss(policy, dataset, cfg, encoder=encoder)
+    assert final_loss < init_loss

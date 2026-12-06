@@ -38,8 +38,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 
-from scpt.model.gnn_encoder import build_node_features, encode_design, encode_node_features, placed_positions_xy
+from scpt.model.gnn_encoder import (
+    build_graph_edges,
+    build_node_features,
+    encode_design,
+    encode_node_features,
+    placed_positions_xy,
+)
 from scpt.model.value_heads import CRITIC_CONTEXT_DIM, build_critic_context
+from scpt.utils import get_autocast_context, ns_to_dict, resolve_amp_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -301,21 +308,32 @@ class PPOEALTrainer:
         # reset — and therefore truncated to the same first n_steps
         # components — on every call.
         self._env_carry: dict[int, dict] = {}
-        # Completed-episode returns from the most recent rollout (diagnostics).
+        # Static graph-edge cache keyed by (id(env), n_comps, n_nets).
+        self._env_edges: dict[tuple[int, int, int], dict[str, torch.Tensor]] = {}
+        # Completed-episode returns and full metrics from the most recent rollout.
         self._episode_returns: list[float] = []
-        # Warmup counter and optional frozen BC reference policy for KL anchor.
+        self._completed_episodes: list[dict[str, Any]] = []
+        # Warmup counter, AMP precision, and optional frozen BC reference policy.
         self.critic_warmup_iters: int = int(getattr(cfg, "critic_warmup_iters", 0))
         self.kl_coef: float = float(getattr(cfg, "kl_coef", 0.0))
+        self.precision: str = str(getattr(cfg, "precision", "fp32"))
+        self._amp_dtype = resolve_amp_dtype(self.device, self.precision)
+        self.scaler = torch.amp.GradScaler("cuda", enabled=(self._amp_dtype == torch.float16))
         self._update_count: int = 0
         self._ref_policy: nn.Module | None = None
         self._ref_encoder: nn.Module | None = None
 
         # Lazy import to avoid circular deps.
         from scpt.agent.lagrangian import MomentumDualUpdater
+        dual_alpha = cfg.dual_alpha
+        if not isinstance(dual_alpha, (int, float, dict)):
+            dual_alpha = ns_to_dict(dual_alpha)
+        dual_max_lambda = float(getattr(cfg, "dual_max_lambda", 100.0))
         self.dual_updater = MomentumDualUpdater(
             constraint_names=list(cfg.constraint_names),
-            alpha=cfg.dual_alpha,
+            alpha=dual_alpha,
             ema_decay=cfg.dual_ema_decay,
+            max_lambda=dual_max_lambda,
         )
 
         # Split optimizer into three param groups so policy/encoder, reward
@@ -369,13 +387,16 @@ class PPOEALTrainer:
         """
         self.buffer.clear()
         self._episode_returns = []
+        self._completed_episodes = []
         carry = self._env_carry.pop(id(env), None)
         if carry is not None:
             raw_obs = carry["raw_obs"]
             ep_return = carry["ep_return"]
+            ep_len = carry["ep_len"]
         else:
             raw_obs, _ = env.reset()
             ep_return = 0.0
+            ep_len = 0
         # Re-prepare so cached embeddings come from the current encoder.
         obs = self._prepare_obs(env, raw_obs)
         done = False
@@ -385,6 +406,7 @@ class PPOEALTrainer:
                 obs = self._prepare_obs(env, raw_obs)
                 done = False
                 ep_return = 0.0
+                ep_len = 0
 
             action, log_prob = self._sample_action(obs)
             value = self._compute_value(obs)
@@ -402,6 +424,7 @@ class PPOEALTrainer:
             done = terminated or truncated
             costs = info.get("costs", {})
             ep_return += float(reward)
+            ep_len += 1
 
             self.buffer.add(
                 obs=obs,
@@ -415,11 +438,23 @@ class PPOEALTrainer:
             )
             if done:
                 self._episode_returns.append(ep_return)
+                ep_record: dict[str, Any] = {
+                    "return": float(ep_return),
+                    "length": int(ep_len),
+                }
+                em = info.get("episode_metrics")
+                if isinstance(em, dict):
+                    ep_record.update(em)
+                self._completed_episodes.append(ep_record)
             obs = next_obs
             raw_obs = next_raw_obs
         self._last_obs = obs
         if not done:
-            self._env_carry[id(env)] = {"raw_obs": raw_obs, "ep_return": ep_return}
+            self._env_carry[id(env)] = {
+                "raw_obs": raw_obs,
+                "ep_return": ep_return,
+                "ep_len": ep_len,
+            }
 
     def update(self, env, n_steps: int) -> dict:
         """Collect rollout, run PPO-EAL update, return diagnostics."""
@@ -436,7 +471,9 @@ class PPOEALTrainer:
         z_star, Z_placed, F_pair, grid_xy, action_mask = self._get_policy_inputs(obs)
         placed_xy = self._get_placed_xy(obs, Z_placed.shape[0])
 
-        logits = self.policy(z_star, Z_placed, F_pair, grid_xy, action_mask, placed_xy=placed_xy)
+        with get_autocast_context(self.device, self.precision):
+            logits = self.policy(z_star, Z_placed, F_pair, grid_xy, action_mask, placed_xy=placed_xy)
+        logits = logits.float()
         if torch.isneginf(logits).all():
             # Infeasible state: all actions masked to -inf.
             # Avoid Categorical([-inf, ...]) which produces 0/0 = NaN.
@@ -448,32 +485,35 @@ class PPOEALTrainer:
 
     @torch.no_grad()
     def _compute_ref_log_probs(self, obs: dict) -> torch.Tensor | None:
-        """Compute frozen BC reference log-probabilities over all cells (shape (L,))."""
+        """Compute frozen BC reference log-probabilities over all actions (shape (R*L,))."""
         if self._ref_policy is None:
             return None
         node_features = obs.get("node_features")
+        edge_index = obs.get("edge_index")
         active_idx = obs.get("active_idx")
         placed_indices = obs.get("placed_indices")
-        if (
-            self._ref_encoder is not None
-            and node_features is not None
-            and active_idx is not None
-            and placed_indices is not None
-        ):
-            _, z_star, Z_placed = encode_node_features(
-                node_features, self._ref_encoder, active_idx, placed_indices
-            )
-            F_pair = obs.get("F_pair")
-            if F_pair is not None:
-                F_pair = F_pair.to(device=self.device)
+        with get_autocast_context(self.device, self.precision):
+            if (
+                self._ref_encoder is not None
+                and node_features is not None
+                and active_idx is not None
+                and placed_indices is not None
+            ):
+                _, z_star, Z_placed = encode_node_features(
+                    node_features, self._ref_encoder, active_idx, placed_indices, edge_index=edge_index
+                )
+                F_pair = obs.get("F_pair")
+                if F_pair is not None:
+                    F_pair = F_pair.to(device=self.device)
+                else:
+                    F_pair = torch.zeros(0, self.cfg.pair_dim, dtype=torch.float32, device=self.device)
+                grid_xy = obs["grid_xy"].to(device=self.device) if torch.is_tensor(obs["grid_xy"]) else torch.as_tensor(obs["grid_xy"], dtype=torch.float32, device=self.device)
+                action_mask = obs["action_mask"].to(device=self.device) if torch.is_tensor(obs["action_mask"]) else torch.as_tensor(obs["action_mask"], dtype=torch.float32, device=self.device)
             else:
-                F_pair = torch.zeros(0, self.cfg.pair_dim, dtype=torch.float32, device=self.device)
-            grid_xy = obs["grid_xy"].to(device=self.device) if torch.is_tensor(obs["grid_xy"]) else torch.as_tensor(obs["grid_xy"], dtype=torch.float32, device=self.device)
-            action_mask = obs["action_mask"].to(device=self.device) if torch.is_tensor(obs["action_mask"]) else torch.as_tensor(obs["action_mask"], dtype=torch.float32, device=self.device)
-        else:
-            z_star, Z_placed, F_pair, grid_xy, action_mask = self._get_policy_inputs(obs)
-        placed_xy = self._get_placed_xy(obs, Z_placed.shape[0])
-        logits = self._ref_policy(z_star, Z_placed, F_pair, grid_xy, action_mask, placed_xy=placed_xy)
+                z_star, Z_placed, F_pair, grid_xy, action_mask = self._get_policy_inputs(obs)
+            placed_xy = self._get_placed_xy(obs, Z_placed.shape[0])
+            logits = self._ref_policy(z_star, Z_placed, F_pair, grid_xy, action_mask, placed_xy=placed_xy)
+        logits = logits.float()
         if torch.isneginf(logits).all():
             logits = torch.zeros_like(logits)
         return F.log_softmax(logits, dim=-1).cpu()
@@ -547,13 +587,21 @@ class PPOEALTrainer:
                 return out_term
 
             node_features = build_node_features(design)
-            with torch.no_grad():
+            edge_key = (id(env), len(design.get("components", [])), len(design.get("nets", [])))
+            edge_index = self._env_edges.get(edge_key)
+            if edge_index is None:
+                edge_index = build_graph_edges(design)
+                self._env_edges[edge_key] = edge_index
+            with torch.no_grad(), get_autocast_context(self.device, self.precision):
                 # Compute full-design embeddings; store z_comp_all for rollout
-                # value inference and compact node_features so PPO update can
-                # backpropagate through self.encoder.
+                # value inference and compact node_features + edge_index so PPO
+                # update can backpropagate through self.encoder.
                 z_comp_all, z_star, Z_placed = encode_node_features(
-                    node_features, self.encoder, active_idx, placed_indices
+                    node_features, self.encoder, active_idx, placed_indices, edge_index=edge_index
                 )
+            z_comp_all = z_comp_all.float()
+            z_star = z_star.float()
+            Z_placed = Z_placed.float()
 
             F_pair = torch.zeros((len(placed_indices), self.cfg.pair_dim), dtype=torch.float32, device=self.device)
             try:
@@ -568,11 +616,12 @@ class PPOEALTrainer:
             except Exception as exc:
                 logger.debug("build_pair_features failed: %s", exc)
 
-            # Store compact CPU tensors (node_features enables live encoder gradients during PPO update)
+            # Store compact CPU tensors (node_features + edge_index enable live encoder gradients)
             return {
                 "active_idx": active_idx,
                 "placed_indices": placed_indices,
                 "node_features": {k: v.cpu() for k, v in node_features.items()},
+                "edge_index": edge_index,
                 # Cached no-grad embeddings for rollout action/value sampling
                 "z_star": z_star.cpu(),
                 "Z_placed": Z_placed.cpu(),
@@ -929,6 +978,7 @@ class PPOEALTrainer:
                     i = i_tensor.item()
                     obs_i = self.buffer.obs_list[i]
                     node_features = obs_i.get("node_features")
+                    edge_index = obs_i.get("edge_index")
                     active_idx = obs_i.get("active_idx")
                     placed_indices = obs_i.get("placed_indices")
 
@@ -939,19 +989,20 @@ class PPOEALTrainer:
                         and placed_indices is not None
                     ):
                         # Re-encode with autograd so gradients flow into self.encoder
-                        z_comp_all, z_star, Z_placed = encode_node_features(
-                            node_features, self.encoder, active_idx, placed_indices
-                        )
+                        with get_autocast_context(self.device, self.precision):
+                            z_comp_all, z_star, Z_placed = encode_node_features(
+                                node_features, self.encoder, active_idx, placed_indices, edge_index=edge_index
+                            )
                         F_pair = obs_i.get("F_pair")
                         if F_pair is not None:
                             F_pair = F_pair.to(device=self.device)
                         else:
                             F_pair = torch.zeros(0, self.cfg.pair_dim, dtype=torch.float32, device=self.device)
-                        Z_v = z_comp_all
+                        Z_v = z_comp_all.float()
                     else:
                         z_star, Z_placed, F_pair, _, _ = self._get_policy_inputs(obs_i)
                         z_comp_all = obs_i.get("z_comp_all")
-                        Z_v = z_comp_all.to(device=self.device) if z_comp_all is not None else Z_placed
+                        Z_v = z_comp_all.to(device=self.device).float() if z_comp_all is not None else Z_placed.float()
 
                     # Ensure we use the exact grid/mask stored during rollout
                     grid_xy = self.buffer.grid_xys[i] if i < len(self.buffer.grid_xys) else obs_i["grid_xy"]
@@ -1029,10 +1080,12 @@ class PPOEALTrainer:
                     Z_placed_batch = torch.zeros(batch_size, 0, self.cfg.d, device=self.device)
                     F_pair_batch = torch.zeros(batch_size, 0, self.cfg.pair_dim, device=self.device)
                 
-                # ---- Batched policy forward ----
-                logits = self.policy(z_star_batch, Z_placed_batch, F_pair_batch,
-                                     grid_xy_batch, mask_batch, kv_mask=kv_mask_batch,
-                                     placed_xy=placed_xy_batch)
+                # ---- Batched policy forward (AMP autocast -> fp32 logits/losses) ----
+                with get_autocast_context(self.device, self.precision):
+                    logits = self.policy(z_star_batch, Z_placed_batch, F_pair_batch,
+                                         grid_xy_batch, mask_batch, kv_mask=kv_mask_batch,
+                                         placed_xy=placed_xy_batch)
+                logits = logits.float()
                 if torch.isneginf(logits).all(dim=-1).any():
                     infeasible_rows = torch.isneginf(logits).all(dim=-1, keepdim=True)
                     logits = torch.where(infeasible_rows, torch.zeros_like(logits), logits)
@@ -1097,7 +1150,8 @@ class PPOEALTrainer:
                     total_v_loss = total_v_loss + 0.5 * (v_pred_c - constraint_returns[cname][idx]).pow(2).mean()
 
                 # Single backward pass; encoder receives only policy gradients.
-                (policy_loss + total_v_loss).backward()
+                self.scaler.scale(policy_loss + total_v_loss).backward()
+                self.scaler.unscale_(self.optimizer)
 
                 # Clip policy, critics, and encoder separately.
                 torch.nn.utils.clip_grad_norm_(self.policy.parameters(), max_norm=0.5)
@@ -1105,7 +1159,8 @@ class PPOEALTrainer:
                 if self.encoder is not None:
                     torch.nn.utils.clip_grad_norm_(self.encoder.parameters(), max_norm=0.5)
 
-                self.optimizer.step()
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
 
                 total_policy_loss += float(policy_loss.item())
                 total_value_loss += float(total_v_loss.item())
@@ -1148,4 +1203,5 @@ class PPOEALTrainer:
             "critic_warmup": is_warmup,
             "lambdas": self.dual_updater.lambdas,
             "episode_returns": list(self._episode_returns),
+            "completed_episodes": list(self._completed_episodes),
         }

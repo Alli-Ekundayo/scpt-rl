@@ -23,12 +23,15 @@ class MomentumDualUpdater:
     Attributes:
         constraint_names: ordered list of constraint names (must match the
             keys in `phi_c_by_name` passed to `update`).
-        alpha: learning rate for the dual ascent step.
+        alpha: learning rate for the dual ascent step (scalar float or
+            per-constraint dict ``{constraint_name: float}``).
         ema_decay: EMA smoothing coefficient for phi_c. 0 = no smoothing
             (raw phi), 0.99 = very heavy smoothing. 0.9 is a reasonable default.
+        max_lambda: upper clamp on every λ_i (prevents runaway multiplier growth
+            from squashing the reward gradient).
     """
     constraint_names: list[str]
-    alpha: float
+    alpha: float | dict[str, float]
     ema_decay: float
     max_lambda: float = 100.0
     _lambdas: dict[str, float] = field(default_factory=dict)
@@ -39,22 +42,28 @@ class MomentumDualUpdater:
             self._lambdas.setdefault(n, 0.0)
             self._ema.setdefault(n, 0.0)
 
+    def _alpha_for(self, name: str) -> float:
+        if isinstance(self.alpha, dict):
+            return float(self.alpha.get(name, self.alpha.get("default", 1.0)))
+        return float(self.alpha)
+
     def update(self, phi_c_by_name: dict[str, float]) -> dict[str, float]:
         """Apply one dual-ascent step. Returns the updated λ values.
 
         Each constraint's update:
             ema_i = decay * ema_i + (1 - decay) * phi_c_i
-            lambda_i = max(0, lambda_i + alpha * ema_i)
+            lambda_i = clamp(lambda_i + alpha_i * ema_i, 0, max_lambda)
 
-        The clamping to [0, ∞) enforces dual feasibility — λ for satisfied
-        constraints (negative phi_c) decays back toward 0 instead of going
-        negative.
+        The clamping to [0, max_lambda] enforces dual feasibility — λ for
+        satisfied constraints (negative phi_c) decays back toward 0 instead of
+        going negative.
         """
         out: dict[str, float] = {}
         for n in self.constraint_names:
             phi = phi_c_by_name.get(n, 0.0)
             self._ema[n] = self.ema_decay * self._ema[n] + (1.0 - self.ema_decay) * phi
-            self._lambdas[n] = max(0.0, min(self.max_lambda, self._lambdas[n] + self.alpha * self._ema[n]))
+            step_alpha = self._alpha_for(n)
+            self._lambdas[n] = max(0.0, min(self.max_lambda, self._lambdas[n] + step_alpha * self._ema[n]))
             out[n] = self._lambdas[n]
         return out
 

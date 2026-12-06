@@ -1,26 +1,29 @@
 """SCPT-RL training entrypoint.
 
 Two-phase training loop:
-  Phase 1 — BC warm-start: imitate expert placements from KiCad board files.
+  Phase 1 — BC warm-start: imitate expert placements (and rotations) from KiCad
+            board files, evaluated on a held-out BC validation split.
   Phase 2 — PPO-EAL fine-tuning: policy-gradient with augmented-Lagrangian
-             constraint enforcement (clearance, HPWL, partition-cut budget).
+            constraint enforcement, per-board completed-episode metrics, and
+            periodic held-out greedy evaluation with best-checkpoint selection.
 
 Usage::
 
     python scripts/train.py --config configs/default.yaml
-    python scripts/train.py --config configs/default.yaml --no-wandb
+    python scripts/train.py --config configs/default.yaml --no-wandb --seed 42
 
-Checkpoints are written to <run_dir>/checkpoints/ every `checkpoint_interval`
-outer iterations and at the end of training.
-
-W&B is optional — if ``wandb`` is unavailable or ``--no-wandb`` is passed,
-metrics are only printed to stdout.
+Checkpoints are written to <run_dir>/checkpoints/:
+  - iter_000000.pt  (post-BC reference checkpoint, same seed)
+  - iter_NNNNNN.pt  (every `checkpoint_interval` outer iterations)
+  - best.pt         (lowest held-out greedy selection score)
+  - latest.pt       (final checkpoint reached)
 """
 from __future__ import annotations
 
 import argparse
 import json
 import logging
+import shutil
 import signal
 import time
 from pathlib import Path
@@ -30,8 +33,11 @@ from typing import Any
 import torch
 
 from scpt.utils import (
+    configure_torch_backends,
     load_cfg as _load_cfg,
     ns_to_dict as _ns_to_dict,
+    resolve_amp_dtype,
+    seed_everything,
     select_device as _select_device,
     validate_cfg,
 )
@@ -52,29 +58,38 @@ logger = logging.getLogger("scpt.train")
 # ---------------------------------------------------------------------------
 
 def build_models(cfg: SimpleNamespace):
-    """Instantiate policy and value heads from config."""
-    from scpt.model.gnn_encoder import HeteroPCBEncoder
+    """Instantiate heterogeneous GNN encoder, SCPT policy, and value heads."""
+    from scpt.model.gnn_encoder import DEFAULT_NODE_DIMS, HeteroPCBEncoder
     from scpt.model.scpt_transformer import SCPTPolicy
     from scpt.model.value_heads import ValueHeads
 
+    n_rotations = max(1, int(getattr(cfg.env, "n_rotations", 1)))
+    gnn_layers = int(getattr(cfg.model, "gnn_layers", 2))
+    max_query_tokens = getattr(cfg.model, "max_query_tokens", 65536)
+
     encoder = HeteroPCBEncoder(
-        node_dims={"component": 6, "pad": 4, "net": 6},
+        node_dims=DEFAULT_NODE_DIMS,
         hidden=cfg.model.d,
+        n_mp_layers=gnn_layers,
     )
     policy = SCPTPolicy(
         d=cfg.model.d,
         pair_dim=cfg.model.pair_dim,
         n_heads=cfg.model.n_heads,
         n_layers=cfg.model.n_layers,
-        max_query_tokens=getattr(cfg.model, "max_query_tokens", 4096),
+        max_query_tokens=max_query_tokens,
+        n_rotations=n_rotations,
     )
     value_heads = ValueHeads(
         d=cfg.model.d,
         constraint_names=list(cfg.ppo.constraint_names),
     )
     logger.info(
-        "Encoder: %d params | Policy: %d params | ValueHeads: %d params",
+        "Encoder (%d MP layers): %d params | Policy (R=%d, chunk=%s): %d params | ValueHeads: %d params",
+        gnn_layers,
         sum(p.numel() for p in encoder.parameters()),
+        n_rotations,
+        max_query_tokens,
         sum(p.numel() for p in policy.parameters()),
         sum(p.numel() for p in value_heads.parameters()),
     )
@@ -98,23 +113,25 @@ def save_checkpoint(
     dual_updater,
     outer_iter: int,
     cfg: SimpleNamespace,
+    filename: str | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> Path:
     """Save a checkpoint. Returns the path written."""
     ckpt_dir = run_dir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    path = ckpt_dir / f"iter_{outer_iter:06d}.pt"
-    torch.save(
-        {
-            "outer_iter": outer_iter,
-            "encoder_state": encoder.state_dict(),
-            "policy_state": policy.state_dict(),
-            "value_heads_state": value_heads.state_dict(),
-            "lambdas": dual_updater.lambdas,
-            "ema": dual_updater._ema,
-            "cfg": _ns_to_dict(cfg),
-        },
-        path,
-    )
+    path = ckpt_dir / (filename if filename is not None else f"iter_{outer_iter:06d}.pt")
+    payload: dict[str, Any] = {
+        "outer_iter": outer_iter,
+        "encoder_state": encoder.state_dict(),
+        "policy_state": policy.state_dict(),
+        "value_heads_state": value_heads.state_dict(),
+        "lambdas": dual_updater.lambdas if dual_updater is not None else {},
+        "ema": dict(dual_updater._ema) if dual_updater is not None else {},
+        "cfg": _ns_to_dict(cfg),
+    }
+    if extra:
+        payload.update(extra)
+    torch.save(payload, path)
     logger.info("Checkpoint → %s", path)
     return path
 
@@ -150,6 +167,21 @@ def load_checkpoint(
 # Phase 1: BC warm-start
 # ---------------------------------------------------------------------------
 
+def _build_bc_cfg(cfg: SimpleNamespace) -> SimpleNamespace:
+    """Construct the bc_cfg namespace needed by BCDataset / bc_pretrain / eval_bc_loss."""
+    return SimpleNamespace(
+        grid_resolution_mm=cfg.env.grid_resolution_mm,
+        min_spacing_mm=cfg.env.min_spacing_mm,
+        n_rotations=max(1, int(getattr(cfg.env, "n_rotations", 1))),
+        d=cfg.model.d,
+        pair_dim=cfg.model.pair_dim,
+        epochs=getattr(cfg.bc, "epochs", 1),
+        lr=getattr(cfg.bc, "lr", 1e-3),
+        bc_batch_size=getattr(cfg.bc, "batch_size", 32),
+        precision=getattr(cfg, "precision", "auto"),
+    )
+
+
 def run_bc_phase(
     policy: torch.nn.Module,
     cfg: SimpleNamespace,
@@ -157,7 +189,7 @@ def run_bc_phase(
     log_path: Path | None = None,
     encoder: torch.nn.Module | None = None,
 ) -> None:
-    """Behavioural-cloning warm-start phase."""
+    """Behavioural-cloning warm-start phase with held-out BC validation."""
     from scpt.training.bc_pretrain import BCDataset, bc_pretrain, eval_bc_loss, uniform_bc_loss
 
     board_paths = list(cfg.bc.board_paths) if hasattr(cfg.bc, "board_paths") else []
@@ -165,39 +197,67 @@ def run_bc_phase(
         logger.warning("bc.board_paths is empty — skipping BC phase")
         return
 
-    bc_cfg = SimpleNamespace(
-        grid_resolution_mm=cfg.env.grid_resolution_mm,
-        min_spacing_mm=cfg.env.min_spacing_mm,
-        d=cfg.model.d,
-        pair_dim=cfg.model.pair_dim,
-        epochs=cfg.bc.epochs,
-        lr=cfg.bc.lr,
+    val_board_paths = (
+        list(cfg.bc.val_board_paths)
+        if hasattr(cfg.bc, "val_board_paths") and cfg.bc.val_board_paths
+        else []
     )
 
-    logger.info("Building BC dataset from %d board(s)…", len(board_paths))
-    dataset = BCDataset(board_paths=board_paths, cfg=bc_cfg)
-    logger.info("BC dataset: %d episodes, %d steps", len(dataset), len(dataset.all_steps()))
+    bc_cfg = _build_bc_cfg(cfg)
 
-    baseline = uniform_bc_loss(dataset)
-    history = bc_pretrain(policy, dataset, bc_cfg, encoder=encoder) or []
+    logger.info("Building BC train dataset from %d board(s)…", len(board_paths))
+    train_dataset = BCDataset(board_paths=board_paths, cfg=bc_cfg)
+    logger.info("BC train dataset: %d episodes, %d steps", len(train_dataset), len(train_dataset.all_steps()))
 
-    val_loss = eval_bc_loss(policy, dataset, bc_cfg, encoder=encoder)
-    logger.info("BC complete. eval_loss=%.4f (uniform-random baseline %.4f)", val_loss, baseline)
-    if val_loss > baseline - 0.1:
+    val_dataset = None
+    if val_board_paths:
+        logger.info("Building held-out BC val dataset from %d board(s)…", len(val_board_paths))
+        val_dataset = BCDataset(board_paths=val_board_paths, cfg=bc_cfg)
+        logger.info("BC val dataset: %d episodes, %d steps", len(val_dataset), len(val_dataset.all_steps()))
+
+    train_baseline = uniform_bc_loss(train_dataset)
+    history = bc_pretrain(policy, train_dataset, bc_cfg, encoder=encoder) or []
+
+    train_eval_loss = eval_bc_loss(policy, train_dataset, bc_cfg, encoder=encoder)
+    if val_dataset is not None and len(val_dataset.all_steps()) > 0:
+        val_loss = eval_bc_loss(policy, val_dataset, bc_cfg, encoder=encoder)
+        val_baseline = uniform_bc_loss(val_dataset)
+        eval_split = "val"
+    else:
+        val_loss = train_eval_loss
+        val_baseline = train_baseline
+        eval_split = "train"
+
+    logger.info(
+        "BC complete. train_eval_loss=%.4f (uniform %.4f) | %s_eval_loss=%.4f (uniform %.4f)",
+        train_eval_loss, train_baseline, eval_split, val_loss, val_baseline,
+    )
+    if val_loss > val_baseline - 0.1:
         logger.warning(
-            "BC eval loss %.4f is within 0.1 nats of a uniform-random policy (%.4f) — "
-            "the policy has not learned the expert placements.", val_loss, baseline,
+            "BC %s eval loss %.4f is within 0.1 nats of uniform-random (%.4f).",
+            eval_split, val_loss, val_baseline,
         )
     if log_path is not None:
         for epoch, tl in enumerate(history):
             _append_jsonl(log_path, {"bc_epoch": epoch + 1, "bc/train_loss": tl, "phase": "bc_train"})
         _append_jsonl(log_path, {
-            "iter": 0, "bc/eval_loss": val_loss, "bc/uniform_baseline": baseline, "phase": "bc",
+            "iter": 0,
+            "bc/train_eval_loss": train_eval_loss,
+            "bc/eval_loss": val_loss,
+            "bc/eval_split": eval_split,
+            "bc/uniform_baseline": val_baseline,
+            "bc/train_uniform_baseline": train_baseline,
+            "phase": "bc",
         })
     if use_wandb:
         try:
             import wandb
-            wandb.log({"bc/eval_loss": val_loss, "phase": "bc_done"})
+            wandb.log({
+                "bc/train_eval_loss": train_eval_loss,
+                "bc/eval_loss": val_loss,
+                "bc/uniform_baseline": val_baseline,
+                "phase": "bc_done",
+            })
         except Exception:
             pass
 
@@ -206,16 +266,139 @@ def run_bc_phase(
 # Phase 2: PPO-EAL loop
 # ---------------------------------------------------------------------------
 
-def _build_bc_cfg(cfg: SimpleNamespace) -> SimpleNamespace:
-    """Construct the bc_cfg namespace needed by BCDataset / eval_bc_loss."""
-    return SimpleNamespace(
-        grid_resolution_mm=cfg.env.grid_resolution_mm,
-        min_spacing_mm=cfg.env.min_spacing_mm,
+def _summarize_completed_episodes(completed: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate completed-episode return, HPWL, ratio, overlap, and infeasibility."""
+    if not completed:
+        return {
+            "episodes_completed": 0,
+            "episode_return_mean": None,
+            "episode_hpwl_mm_mean": None,
+            "episode_hpwl_ratio_mean": None,
+            "episode_overlap_mm2_mean": None,
+            "episode_infeasible_rate": None,
+        }
+    rets = [float(e["return"]) for e in completed if e.get("return") is not None]
+    hpwls = [float(e["final_hpwl_mm"]) for e in completed if e.get("final_hpwl_mm") is not None]
+    ratios = [float(e["hpwl_ratio"]) for e in completed if e.get("hpwl_ratio") is not None]
+    ovs = [float(e["final_overlap_mm2"]) for e in completed if e.get("final_overlap_mm2") is not None]
+    infeas = [1.0 if e.get("infeasible", False) else 0.0 for e in completed]
+    return {
+        "episodes_completed": len(completed),
+        "episode_return_mean": (sum(rets) / len(rets)) if rets else None,
+        "episode_hpwl_mm_mean": (sum(hpwls) / len(hpwls)) if hpwls else None,
+        "episode_hpwl_ratio_mean": (sum(ratios) / len(ratios)) if ratios else None,
+        "episode_overlap_mm2_mean": (sum(ovs) / len(ovs)) if ovs else None,
+        "episode_infeasible_rate": (sum(infeas) / len(infeas)) if infeas else None,
+    }
+
+
+def _run_heldout_eval(
+    *,
+    policy: torch.nn.Module,
+    encoder: torch.nn.Module,
+    value_heads: torch.nn.Module,
+    dual_updater,
+    eval_envs: list,
+    cfg: SimpleNamespace,
+    run_dir: Path,
+    outer_iter: int,
+    best_state: dict[str, Any],
+    log_path: Path | None,
+    use_wandb: bool,
+) -> None:
+    """Evaluate greedy policy on held-out boards, log metrics, and update best.pt."""
+    if not eval_envs:
+        return
+    from scpt.training.eval_utils import evaluate_policy_on_boards
+
+    precision = getattr(cfg, "precision", "auto")
+    summary = evaluate_policy_on_boards(
+        policy=policy,
+        encoder=encoder,
+        envs_or_paths=eval_envs,
+        env_cfg=None,
         d=cfg.model.d,
         pair_dim=cfg.model.pair_dim,
-        epochs=getattr(cfg.bc, "epochs", 1),
-        lr=getattr(cfg.bc, "lr", 1e-3),
+        stochastic=False,
+        n_episodes=1,
+        precision=precision,
     )
+    score = float(summary["selection_score"])
+    is_best = score < best_state["score"]
+    if is_best:
+        best_state["score"] = score
+        best_state["iter"] = outer_iter
+        save_checkpoint(
+            run_dir, encoder, policy, value_heads, dual_updater, outer_iter, cfg,
+            filename="best.pt",
+            extra={
+                "best_score": score,
+                "best_iter": outer_iter,
+                "heldout_eval": summary,
+            },
+        )
+
+    gmean_str = (
+        f"{summary['hpwl_ratio_gmean']:.3f}x"
+        if summary["hpwl_ratio_gmean"] is not None
+        else "n/a"
+    )
+    ov_str = (
+        f"{summary['mean_overlap_mm2']:.2f}mm²"
+        if summary["mean_overlap_mm2"] is not None
+        else "n/a"
+    )
+    logger.info(
+        "[%05d] Held-out greedy (%d boards): score=%.4f  hpwl_gmean=%s  overlap=%s  infeas=%.1f%%%s",
+        outer_iter,
+        summary["n_boards"],
+        score,
+        gmean_str,
+        ov_str,
+        100.0 * summary["infeasible_rate"],
+        "  ★ NEW BEST" if is_best else f"  (best={best_state['score']:.4f} @ iter {best_state['iter']})",
+    )
+
+    if log_path is not None:
+        rec = {
+            "iter": outer_iter,
+            "phase": "eval",
+            "eval/heldout_score": score,
+            "eval/heldout_hpwl_ratio_gmean": summary["hpwl_ratio_gmean"],
+            "eval/heldout_overlap_mm2_mean": summary["mean_overlap_mm2"],
+            "eval/heldout_infeasible_rate": summary["infeasible_rate"],
+            "eval/heldout_return_mean": summary["mean_return"],
+            "eval/is_best": is_best,
+            "eval/per_board": {
+                b["board_name"]: {
+                    "hpwl_ratio": b["hpwl_ratio"],
+                    "final_hpwl_mm": b["final_hpwl_mm"],
+                    "final_overlap_mm2": b["final_overlap_mm2"],
+                    "infeasible_rate": b["infeasible_rate"],
+                }
+                for b in summary["per_board"]
+            },
+        }
+        _append_jsonl(log_path, rec)
+
+    if use_wandb:
+        try:
+            import wandb
+            wb = {
+                "eval/heldout_score": score,
+                "eval/heldout_hpwl_ratio_gmean": summary["hpwl_ratio_gmean"],
+                "eval/heldout_overlap_mm2_mean": summary["mean_overlap_mm2"],
+                "eval/heldout_infeasible_rate": summary["infeasible_rate"],
+            }
+            for b in summary["per_board"]:
+                bn = b["board_name"]
+                if b["hpwl_ratio"] is not None:
+                    wb[f"eval/hpwl_ratio/{bn}"] = b["hpwl_ratio"]
+                if b["final_overlap_mm2"] is not None:
+                    wb[f"eval/overlap_mm2/{bn}"] = b["final_overlap_mm2"]
+            wandb.log(wb, step=outer_iter)
+        except Exception:
+            pass
 
 
 def run_ppo_phase(
@@ -236,6 +419,10 @@ def run_ppo_phase(
         logger.warning("env.board_paths is empty — skipping PPO-EAL phase")
         return
 
+    dual_alpha_raw = cfg.ppo.dual_alpha
+    if isinstance(dual_alpha_raw, SimpleNamespace):
+        dual_alpha_raw = _ns_to_dict(dual_alpha_raw)
+
     ppo_cfg = SimpleNamespace(
         d=cfg.model.d,
         pair_dim=cfg.model.pair_dim,
@@ -247,16 +434,16 @@ def run_ppo_phase(
         constraint_budgets=_ns_to_dict(cfg.ppo.constraint_budgets),
         lr=cfg.ppo.lr,
         critic_lr=getattr(cfg.ppo, "critic_lr", cfg.ppo.lr),
-        # Separate LR for constraint critics (default: lr/5 if not in config).
         constraint_critic_lr=getattr(cfg.ppo, "constraint_critic_lr", cfg.ppo.lr / 5.0),
         critic_warmup_iters=getattr(cfg.ppo, "critic_warmup_iters", 0),
         kl_coef=getattr(cfg.ppo, "kl_coef", 0.0),
         epochs=cfg.ppo.epochs,
         minibatch_size=cfg.ppo.minibatch_size,
-        dual_alpha=cfg.ppo.dual_alpha,
+        dual_alpha=dual_alpha_raw,
         dual_ema_decay=cfg.ppo.dual_ema_decay,
+        dual_max_lambda=float(getattr(cfg.ppo, "dual_max_lambda", 100.0)),
+        precision=getattr(cfg, "precision", "auto"),
     )
-
 
     trainer = PPOEALTrainer(policy, value_heads, ppo_cfg, encoder=encoder)
     start_iter = 0
@@ -274,20 +461,45 @@ def run_ppo_phase(
             ppo_cfg.critic_warmup_iters,
         )
 
-    # Build envs (one per board for now; multi-env can be added later).
+    # Build training envs.
     envs = _build_envs(board_paths, cfg)
     if not envs:
         logger.error("No environments could be constructed — aborting PPO phase")
         return
 
+    # Build held-out eval envs (for best-checkpoint selection).
+    eval_board_paths = (
+        list(cfg.eval.board_paths)
+        if hasattr(cfg, "eval") and hasattr(cfg.eval, "board_paths") and cfg.eval.board_paths
+        else []
+    )
+    eval_envs = _build_envs(eval_board_paths, cfg) if eval_board_paths else []
+
     n_iters = cfg.ppo.n_outer_iters
     n_steps = cfg.ppo.n_steps_per_iter
     ckpt_interval = getattr(cfg.ppo, "checkpoint_interval", 100)
+    eval_interval = getattr(cfg.ppo, "eval_interval", ckpt_interval)
     log_interval = getattr(cfg.ppo, "log_interval", 10)
 
-    # Wall-clock budget (e.g. Kaggle's 12h session limit).  When it runs out —
-    # or on SIGTERM / Ctrl-C — we save a checkpoint at the current iteration
-    # instead of losing everything since the last periodic checkpoint.
+    # Save exact same-seed iter-0 (post-BC) checkpoint & evaluate held-out baseline.
+    best_state: dict[str, Any] = {"score": float("inf"), "iter": start_iter}
+    if not resume_from:
+        save_checkpoint(run_dir, encoder, policy, value_heads, trainer.dual_updater, 0, cfg)
+    if eval_envs:
+        _run_heldout_eval(
+            policy=policy,
+            encoder=encoder,
+            value_heads=value_heads,
+            dual_updater=trainer.dual_updater,
+            eval_envs=eval_envs,
+            cfg=cfg,
+            run_dir=run_dir,
+            outer_iter=start_iter,
+            best_state=best_state,
+            log_path=log_path,
+            use_wandb=use_wandb,
+        )
+
     max_minutes = getattr(cfg.ppo, "max_runtime_minutes", None)
     deadline = time.monotonic() + 60.0 * float(max_minutes) if max_minutes else None
     stop_requested = {"flag": False}
@@ -298,12 +510,17 @@ def run_ppo_phase(
 
     try:
         signal.signal(signal.SIGTERM, _request_stop)
-    except (ValueError, OSError):  # not in main thread (e.g. notebook)
+    except (ValueError, OSError):
         pass
 
-    # BC drift-check dataset is built once and reused at every checkpoint.
+    # Held-out BC drift-check dataset (uses bc.val_board_paths if present, else bc.board_paths).
     bc_drift_ds = None
     bc_drift_cfg = None
+    bc_drift_paths = (
+        list(cfg.bc.val_board_paths)
+        if hasattr(cfg, "bc") and hasattr(cfg.bc, "val_board_paths") and cfg.bc.val_board_paths
+        else (list(cfg.bc.board_paths) if hasattr(cfg, "bc") and hasattr(cfg.bc, "board_paths") else [])
+    )
 
     logger.info("PPO-EAL: %d outer iters × %d steps/iter", n_iters, n_steps)
 
@@ -314,8 +531,9 @@ def run_ppo_phase(
             break
         t0 = time.perf_counter()
 
-        # Round-robin over envs each outer iter.
+        # Round-robin over training envs each outer iter.
         env = envs[outer_iter % len(envs)]
+        board_stem = Path(getattr(env, "board_path", f"env{outer_iter % len(envs)}")).stem
         try:
             diag = trainer.update(env, n_steps=n_steps)
         except KeyboardInterrupt:
@@ -327,14 +545,25 @@ def run_ppo_phase(
         reward_mean = diag.get("reward_mean", float("nan"))
         phi_c = diag.get("phi_c", {})
         lambdas = diag.get("lambdas", {})
+        ep_summary = _summarize_completed_episodes(diag.get("completed_episodes", []))
 
         if (outer_iter + 1) % log_interval == 0 or outer_iter == 0:
             phi_str = "  ".join(f"{k}={v:.3f}" for k, v in phi_c.items())
             lam_str = "  ".join(f"λ_{k}={v:.4f}" for k, v in lambdas.items())
             warmup_tag = " [WARMUP]" if diag.get("critic_warmup") else ""
+            ep_str = ""
+            if ep_summary["episodes_completed"] > 0:
+                hr = ep_summary["episode_hpwl_ratio_mean"]
+                ov = ep_summary["episode_overlap_mm2_mean"]
+                hr_s = f"{hr:.2f}x" if hr is not None else "n/a"
+                ov_s = f"{ov:.2f}mm²" if ov is not None else "n/a"
+                ep_str = (
+                    f"  ep_ret={ep_summary['episode_return_mean']:.2f}"
+                    f"  hpwl={hr_s}  ov={ov_s}"
+                )
             logger.info(
-                "[%05d/%d]%s reward=%.4f  vL=%.2f  ent=%.2f  kl=%.3f  %s  %s  (%.2fs)",
-                outer_iter + 1, n_iters, warmup_tag, reward_mean,
+                "[%05d/%d]%s (%s)%s  vL=%.2f  ent=%.2f  kl=%.3f  %s  %s  (%.2fs)",
+                outer_iter + 1, n_iters, warmup_tag, board_stem, ep_str,
                 diag.get("value_loss", float("nan")),
                 diag.get("entropy", float("nan")),
                 diag.get("kl_to_bc", 0.0),
@@ -342,12 +571,9 @@ def run_ppo_phase(
             )
 
         if log_path is not None:
-            ep_returns = diag.get("episode_returns", [])
             record = {
                 "iter": outer_iter + 1,
-                # Which board this iteration trained on — rewards are NOT
-                # comparable across boards, so plots should group by this.
-                "board": Path(getattr(env, "board_path", f"env{outer_iter % len(envs)}")).stem,
+                "board": board_stem,
                 "ppo/reward_mean": reward_mean,
                 "ppo/policy_loss": diag.get("policy_loss", float("nan")),
                 "ppo/value_loss": diag.get("value_loss", float("nan")),
@@ -356,15 +582,17 @@ def run_ppo_phase(
                 "ppo/approx_kl": diag.get("approx_kl", 0.0),
                 "ppo/clip_frac": diag.get("clip_frac", 0.0),
                 "ppo/critic_warmup": bool(diag.get("critic_warmup", False)),
-                "ppo/episode_return_mean": (sum(ep_returns) / len(ep_returns)) if ep_returns else None,
-                "ppo/episodes_completed": len(ep_returns),
+                "ppo/episode_return_mean": ep_summary["episode_return_mean"],
+                "ppo/episode_hpwl_mm_mean": ep_summary["episode_hpwl_mm_mean"],
+                "ppo/episode_hpwl_ratio_mean": ep_summary["episode_hpwl_ratio_mean"],
+                "ppo/episode_overlap_mm2_mean": ep_summary["episode_overlap_mm2_mean"],
+                "ppo/episode_infeasible_rate": ep_summary["episode_infeasible_rate"],
+                "ppo/episodes_completed": ep_summary["episodes_completed"],
             }
             for k, v in phi_c.items():
                 record[f"ppo/phi_c/{k}"] = v
             for k, v in lambdas.items():
                 record[f"ppo/lambda/{k}"] = v
-            # Raw cost mean and GAE advantage mean — key for distinguishing
-            # "j_c is itself large" vs "critic is producing noisy advantages".
             for k, v in diag.get("j_c", {}).items():
                 record[f"ppo/j_c/{k}"] = v
             for k, v in diag.get("c_adv_mean", {}).items():
@@ -372,24 +600,36 @@ def run_ppo_phase(
             _append_jsonl(log_path, record)
 
         if use_wandb:
-            _wandb_log_iter(outer_iter, diag)
+            _wandb_log_iter(outer_iter, board_stem, diag, ep_summary)
+
+        # Periodic held-out greedy eval & best-checkpoint selection.
+        if eval_envs and eval_interval > 0 and (outer_iter + 1) % eval_interval == 0:
+            _run_heldout_eval(
+                policy=policy,
+                encoder=encoder,
+                value_heads=value_heads,
+                dual_updater=trainer.dual_updater,
+                eval_envs=eval_envs,
+                cfg=cfg,
+                run_dir=run_dir,
+                outer_iter=outer_iter + 1,
+                best_state=best_state,
+                log_path=log_path,
+                use_wandb=use_wandb,
+            )
 
         if (outer_iter + 1) % ckpt_interval == 0:
             save_checkpoint(run_dir, encoder, policy, value_heads, trainer.dual_updater, outer_iter + 1, cfg)
 
-            # Log BC eval loss at each checkpoint so visualize.py can plot
-            # BC drift over PPO training (not just the single pretraining point).
-            bc_board_paths = list(cfg.bc.board_paths) if hasattr(cfg, "bc") and hasattr(cfg.bc, "board_paths") else []
-            if bc_board_paths and log_path is not None:
+            # Log held-out BC eval loss at each checkpoint to track BC drift.
+            if bc_drift_paths and log_path is not None:
                 try:
                     from scpt.training.bc_pretrain import BCDataset, eval_bc_loss as _eval_bc_loss
                     if bc_drift_ds is None:
                         bc_drift_cfg = _build_bc_cfg(cfg)
-                        bc_drift_ds = BCDataset(board_paths=bc_board_paths, cfg=bc_drift_cfg)
-                    _bc_cfg = bc_drift_cfg
-                    _bc_ds = bc_drift_ds
-                    if len(_bc_ds) > 0:
-                        _bc_loss = _eval_bc_loss(policy, _bc_ds, _bc_cfg, encoder=encoder)
+                        bc_drift_ds = BCDataset(board_paths=bc_drift_paths, cfg=bc_drift_cfg)
+                    if len(bc_drift_ds) > 0:
+                        _bc_loss = _eval_bc_loss(policy, bc_drift_ds, bc_drift_cfg, encoder=encoder)
                         _append_jsonl(log_path, {
                             "iter": outer_iter + 1,
                             "bc/eval_loss": _bc_loss,
@@ -405,24 +645,44 @@ def run_ppo_phase(
                 except Exception as _bc_e:
                     logger.warning("BC eval loss check failed: %s", _bc_e)
 
-    # Final checkpoint at the iteration actually reached (may be < n_iters
-    # if the time budget ran out or the run was interrupted).
+    # Final held-out eval if last_iter didn't just run one.
+    if eval_envs and (eval_interval <= 0 or last_iter % eval_interval != 0):
+        _run_heldout_eval(
+            policy=policy,
+            encoder=encoder,
+            value_heads=value_heads,
+            dual_updater=trainer.dual_updater,
+            eval_envs=eval_envs,
+            cfg=cfg,
+            run_dir=run_dir,
+            outer_iter=last_iter,
+            best_state=best_state,
+            log_path=log_path,
+            use_wandb=use_wandb,
+        )
+
     final_path = save_checkpoint(run_dir, encoder, policy, value_heads, trainer.dual_updater, last_iter, cfg)
     try:
-        import shutil
         shutil.copyfile(final_path, final_path.parent / "latest.pt")
     except OSError as e:
         logger.warning("Could not write latest.pt: %s", e)
-    logger.info("PPO-EAL complete (%d/%d iters).", last_iter, n_iters)
+    if eval_envs and best_state["score"] < float("inf"):
+        logger.info(
+            "PPO-EAL complete (%d/%d iters). Best held-out checkpoint: iter %d (score=%.4f)",
+            last_iter, n_iters, best_state["iter"], best_state["score"],
+        )
+    else:
+        logger.info("PPO-EAL complete (%d/%d iters).", last_iter, n_iters)
 
 
 def _build_envs(board_paths: list[str], cfg: SimpleNamespace):
     """Try to build PcbPlacementEnv instances; fall back gracefully if Rust wheel missing."""
     try:
-        from scpt.env.pcb_env import PcbPlacementEnv, EnvConfig
+        from scpt.env.pcb_env import EnvConfig, PcbPlacementEnv
         env_cfg = EnvConfig(
             grid_resolution_mm=cfg.env.grid_resolution_mm,
             min_spacing_mm=cfg.env.min_spacing_mm,
+            n_rotations=max(1, int(getattr(cfg.env, "n_rotations", 1))),
             expert_cut_cost=getattr(cfg.env, "expert_cut_cost", 1.0),
             infeasible_penalty=getattr(cfg.env, "infeasible_penalty", 15.0),
             spread_shaping_weight=getattr(cfg.env, "spread_shaping_weight", 0.1),
@@ -440,10 +700,10 @@ def _build_envs(board_paths: list[str], cfg: SimpleNamespace):
         return []
 
 
-def _wandb_log_iter(outer_iter: int, diag: dict) -> None:
+def _wandb_log_iter(outer_iter: int, board_stem: str, diag: dict, ep_summary: dict[str, Any]) -> None:
     try:
         import wandb
-        log = {
+        log: dict[str, Any] = {
             "ppo/reward_mean": diag.get("reward_mean", float("nan")),
             "ppo/policy_loss": diag.get("policy_loss", float("nan")),
             "ppo/value_loss": diag.get("value_loss", float("nan")),
@@ -451,8 +711,18 @@ def _wandb_log_iter(outer_iter: int, diag: dict) -> None:
             "ppo/kl_to_bc": diag.get("kl_to_bc", 0.0),
             "ppo/approx_kl": diag.get("approx_kl", 0.0),
             "ppo/clip_frac": diag.get("clip_frac", 0.0),
+            "ppo/episodes_completed": ep_summary["episodes_completed"],
             "iter": outer_iter + 1,
         }
+        if ep_summary["episode_return_mean"] is not None:
+            log["ppo/episode_return_mean"] = ep_summary["episode_return_mean"]
+            log[f"ppo/episode_return/{board_stem}"] = ep_summary["episode_return_mean"]
+        if ep_summary["episode_hpwl_ratio_mean"] is not None:
+            log["ppo/episode_hpwl_ratio_mean"] = ep_summary["episode_hpwl_ratio_mean"]
+            log[f"ppo/episode_hpwl_ratio/{board_stem}"] = ep_summary["episode_hpwl_ratio_mean"]
+        if ep_summary["episode_overlap_mm2_mean"] is not None:
+            log["ppo/episode_overlap_mm2_mean"] = ep_summary["episode_overlap_mm2_mean"]
+            log[f"ppo/episode_overlap_mm2/{board_stem}"] = ep_summary["episode_overlap_mm2_mean"]
         for k, v in diag.get("phi_c", {}).items():
             log[f"ppo/phi_c/{k}"] = v
         for k, v in diag.get("lambdas", {}).items():
@@ -475,6 +745,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--config", required=True, help="Path to YAML config file")
     parser.add_argument("--run-dir", default="runs/scpt-rl", help="Directory for logs + checkpoints")
     parser.add_argument("--resume", default=None, help="Path to checkpoint to resume from")
+    parser.add_argument("--seed", type=int, default=None, help="Random seed (overrides config)")
+    parser.add_argument(
+        "--precision", default=None, choices=["auto", "bf16", "fp16", "fp32"],
+        help="Compute precision on CUDA (overrides config)",
+    )
     parser.add_argument("--no-wandb", action="store_true", help="Disable W&B logging")
     parser.add_argument("--bc-only", action="store_true", help="Run BC phase only")
     parser.add_argument("--ppo-only", action="store_true", help="Run PPO phase only (skip BC)")
@@ -487,6 +762,13 @@ def main(argv: list[str] | None = None) -> None:
     cfg = _load_cfg(args.config)
     if args.max_runtime_minutes is not None:
         cfg.ppo.max_runtime_minutes = args.max_runtime_minutes
+    seed = args.seed if args.seed is not None else int(getattr(cfg, "seed", 42))
+    precision = args.precision if args.precision is not None else str(getattr(cfg, "precision", "auto"))
+    allow_tf32 = bool(getattr(cfg, "allow_tf32", True))
+    cfg.seed = seed
+    cfg.precision = precision
+    cfg.allow_tf32 = allow_tf32
+
     validate_cfg(cfg, [
         "model.d", "model.pair_dim", "model.n_heads", "model.n_layers",
         "ppo.clip_eps", "ppo.gamma", "ppo.gae_lambda", "ppo.sigma",
@@ -501,8 +783,14 @@ def main(argv: list[str] | None = None) -> None:
     if log_path.exists() and not args.resume:
         log_path.unlink()
 
+    seed_everything(seed)
+    configure_torch_backends(allow_tf32=allow_tf32)
     device = _select_device()
-    logger.info("Using device: %s", device)
+    amp_dtype = resolve_amp_dtype(device, precision)
+    logger.info(
+        "Using device: %s | seed=%d | precision=%s (amp=%s) | tf32=%s",
+        device, seed, precision, amp_dtype or "fp32", allow_tf32,
+    )
 
     use_wandb = not args.no_wandb
     if use_wandb:
@@ -526,6 +814,8 @@ def main(argv: list[str] | None = None) -> None:
     if not args.ppo_only:
         logger.info("=== Phase 1: BC warm-start ===")
         run_bc_phase(policy, cfg, use_wandb, log_path=log_path, encoder=encoder)
+        if args.bc_only:
+            save_checkpoint(run_dir, encoder, policy, value_heads, None, 0, cfg)
 
     if not args.bc_only:
         logger.info("=== Phase 2: PPO-EAL fine-tuning ===")
