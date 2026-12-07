@@ -26,13 +26,29 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from scpt.semantics import (
+    DOMAINS,
+    DOMAIN_TO_IDX,
+    PART_ROLES,
+    PART_ROLE_TO_IDX,
+    PIN_ROLES,
+    PIN_ROLE_TO_IDX,
+    DesignSemantics,
+    annotate_design_semantics,
+)
+
 logger = logging.getLogger(__name__)
 
 # Default raw feature dimensions produced by `build_node_features()`.
+# Legacy prefixes (comp[:8], pad[:4], net[:6]) are preserved verbatim so older
+# checkpoints load cleanly via zero-padding in `_load_from_state_dict`.
 DEFAULT_NODE_DIMS: dict[str, int] = {
-    "component": 8,  # placed, half_w, half_h, log1p(n_pads), x_norm, y_norm, cos_rot, sin_rot
-    "pad": 4,        # local_x (rotated if placed), local_y, net_hash, electrical_proxy_conf
-    "net": 6,        # role one-hot (4), log1p(n_pads), role_confidence
+    # 8 legacy + bottom_layer(1) + part_role(14) + domain(4) + is_edge(1) + is_locked(1) = 29
+    "component": 9 + len(PART_ROLES) + len(DOMAINS) + 2,
+    # 4 legacy + pin_role(4) = 8
+    "pad": 4 + len(PIN_ROLES),
+    # 6 legacy + agnd(1) + pgnd(1) + high_speed(1) + high_voltage(1) + analog(1) = 11
+    "net": 11,
 }
 
 
@@ -169,14 +185,16 @@ class HeteroPCBEncoder(nn.Module):
                 if b_key not in state_dict:
                     state_dict[b_key] = torch.zeros(self.hidden)
 
-        # Backward compatibility 2: legacy 6-dim component projection loaded into 8-dim encoder.
-        comp_w_key = f"{prefix}projections.component.0.weight"
-        if comp_w_key in state_dict and "component" in self.node_dims:
-            w = state_dict[comp_w_key]
-            expected_in = self.node_dims["component"]
-            if w.ndim == 2 and w.shape[1] < expected_in:
-                pad = w.new_zeros((w.shape[0], expected_in - w.shape[1]))
-                state_dict[comp_w_key] = torch.cat([w, pad], dim=1)
+        # Backward compatibility 2: zero-pad any legacy node projection whose
+        # input width is smaller than the current semantic feature dimension
+        # (e.g. 6/8-dim component, 4-dim pad, or 6-dim net loaded into 29/8/11).
+        for name, expected_in in self.node_dims.items():
+            w_key = f"{prefix}projections.{name}.0.weight"
+            if w_key in state_dict:
+                w = state_dict[w_key]
+                if w.ndim == 2 and w.shape[1] < expected_in:
+                    pad = w.new_zeros((w.shape[0], expected_in - w.shape[1]))
+                    state_dict[w_key] = torch.cat([w, pad], dim=1)
 
         # Backward compatibility 3: legacy MLP-only checkpoints without `mp_layers.*`.
         if len(self.mp_layers) > 0:
@@ -318,20 +336,28 @@ def _rotate_2d(x: float, y: float, rot_deg: float) -> tuple[float, float]:
 def build_node_features(
     design: dict[str, Any],
     hidden_for_placed: torch.Tensor | None = None,
+    semantics: DesignSemantics | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Build per-node-type feature tensors from a SCPT PcbDesign dict.
+    """Build per-node-type semantic + geometric feature tensors from a SCPT PcbDesign dict.
 
-    Features:
-    - component (8-dim): placed_flag, local half_w, local half_h, log1p(n_pads),
-      board-normalised x_norm, y_norm, cos(rot_deg), sin(rot_deg).
-    - pad (4-dim): local_pos (rotated into board frame when owning component is
-      placed), net_name hash, electrical_proxy_confidence.
-    - net (6-dim): role one-hot (signal/power/ground/unknown), log1p(pad count),
-      role_confidence.
+    Features (legacy prefixes preserved verbatim at indices [:8]/[:4]/[:6]):
+    - component (29-dim):
+      - [:8]: placed_flag, half_w, half_h, log1p(n_pads), x_norm, y_norm, cos_rot, sin_rot
+      - [8]: bottom_layer flag
+      - [9:23]: 14-way part-role one-hot weighted by role_confidence
+      - [23:27]: 4-way functional-domain one-hot weighted by domain_confidence
+      - [27:29]: is_edge_part, is_mechanical_locked
+    - pad (8-dim):
+      - [:4]: local_pos (rotated if placed), net_name hash, electrical_proxy_confidence
+      - [4:8]: 4-way pin-role one-hot (signal/ic_power/ic_ground/connector_pin) * pin_conf
+    - net (11-dim):
+      - [:6]: role one-hot (signal/power/ground/unknown), log1p(pad count), role_confidence
+      - [6:11]: is_agnd, is_pgnd, is_high_speed, is_high_voltage, is_analog
 
     Returns:
         dict with keys "component", "pad", "net" mapping to (N_type, feat_dim) tensors.
     """
+    sem = semantics if semantics is not None else annotate_design_semantics(design)
     components = design.get("components", [])
     nets = design.get("nets", [])
     placement = design.get("placement", {})
@@ -341,6 +367,12 @@ def build_node_features(
     bw, bh = float(bounds.get("w", 0.0)), float(bounds.get("h", 0.0))
     cx0, cy0 = bx + bw / 2.0, by + bh / 2.0
     pos_scale = max(bw, bh) / 2.0 if max(bw, bh) > 0 else 1.0
+
+    n_roles = len(PART_ROLES)
+    n_domains = len(DOMAINS)
+    comp_dim = DEFAULT_NODE_DIMS["component"]
+    pad_dim = DEFAULT_NODE_DIMS["pad"]
+    net_dim = DEFAULT_NODE_DIMS["net"]
 
     # --- Component features ---
     comp_feats = []
@@ -373,54 +405,90 @@ def build_node_features(
             rot_deg = float(pos_entry.get("rotation_deg", 0.0))
             rad = math.radians(rot_deg)
             cos_r, sin_r = math.cos(rad), math.sin(rad)
+            bot_flag = 1.0 if bool(pos_entry.get("bottom_layer", False)) else 0.0
             comp_rots.append(rot_deg)
         else:
             x, y = 0.0, 0.0
             cos_r, sin_r = 0.0, 0.0
+            bot_flag = 0.0
             comp_rots.append(None)
-        # 8-dim: placed_flag, half_w, half_h, log1p(n_pads), x_norm, y_norm, cos_rot, sin_rot
-        comp_feats.append([
-            1.0 if placed else 0.0,
-            half_w,
-            half_h,
-            math.log1p(n_pads),
-            x,
-            y,
-            cos_r,
-            sin_r,
-        ])
-    comp_tensor = torch.tensor(comp_feats, dtype=torch.float32) if comp_feats else torch.zeros((0, 8))
+
+        role_vec = [0.0] * n_roles
+        dom_vec = [0.0] * n_domains
+        is_edge = 0.0
+        is_locked = 0.0
+        if i < len(sem.components):
+            cs = sem.components[i]
+            r_idx = PART_ROLE_TO_IDX.get(cs.role, n_roles - 1)
+            role_vec[r_idx] = float(cs.role_confidence)
+            d_idx = DOMAIN_TO_IDX.get(cs.domain, 0)
+            dom_vec[d_idx] = float(cs.domain_confidence)
+            is_edge = 1.0 if cs.is_edge_part else 0.0
+            is_locked = 1.0 if cs.is_mechanical_locked else 0.0
+
+        comp_feats.append(
+            [
+                1.0 if placed else 0.0,
+                half_w,
+                half_h,
+                math.log1p(n_pads),
+                x,
+                y,
+                cos_r,
+                sin_r,
+                bot_flag,
+            ]
+            + role_vec
+            + dom_vec
+            + [is_edge, is_locked]
+        )
+    comp_tensor = torch.tensor(comp_feats, dtype=torch.float32) if comp_feats else torch.zeros((0, comp_dim))
 
     # --- Pad features ---
-    # Flatten across all components. Each pad has: local_pos (2, rotated into board
-    # frame if its owning component is already placed), net_name hash (1),
-    # electrical_proxy_confidence (1) -> 4-dim.
+    n_pin_roles = len(PIN_ROLES)
     pad_feats = []
     for i, comp in enumerate(components):
         rot_deg = comp_rots[i]
-        for pad in comp.get("footprint", {}).get("pads", []):
+        for p_idx, pad in enumerate(comp.get("footprint", {}).get("pads", [])):
             lx, ly = pad.get("local_pos", (0.0, 0.0))
             lx, ly = float(lx), float(ly)
             if rot_deg is not None and rot_deg != 0.0:
                 lx, ly = _rotate_2d(lx, ly, rot_deg)
             net_hash = _hash_float(pad.get("net_name", ""))
             conf = float(pad.get("electrical_proxy_confidence", 0.1))
-            pad_feats.append([lx, ly, net_hash, conf])
-    pad_tensor = torch.tensor(pad_feats, dtype=torch.float32) if pad_feats else torch.zeros((0, 4))
+            pin_vec = [0.0] * n_pin_roles
+            ps = sem.pins.get((i, p_idx))
+            if ps is not None:
+                pin_vec[PIN_ROLE_TO_IDX.get(ps.pin_role, 0)] = float(ps.confidence)
+            else:
+                pin_vec[0] = 0.5
+            pad_feats.append([lx, ly, net_hash, conf] + pin_vec)
+    pad_tensor = torch.tensor(pad_feats, dtype=torch.float32) if pad_feats else torch.zeros((0, pad_dim))
 
     # --- Net features ---
-    # role one-hot (signal, power, ground, unknown), log1p(pad count), confidence -> 6-dim.
     role_to_idx = {"signal": 0, "power": 1, "ground": 2, "unknown": 3}
     net_feats = []
-    for net in nets:
-        role = net.get("role", "unknown")
+    for n_idx, net in enumerate(nets):
+        ns = sem.nets[n_idx] if n_idx < len(sem.nets) else None
+        role = ns.role if ns is not None else net.get("role", "unknown")
         one_hot = [0.0, 0.0, 0.0, 0.0]
         idx = role_to_idx.get(role, 3)
         one_hot[idx] = 1.0
         n_pads = len(net.get("pads", []))
-        conf = float(net.get("role_confidence", 0.1))
-        net_feats.append(one_hot + [math.log1p(n_pads), conf])
-    net_tensor = torch.tensor(net_feats, dtype=torch.float32) if net_feats else torch.zeros((0, 6))
+        conf = float(ns.confidence) if ns is not None else float(net.get("role_confidence", 0.1))
+        extra = (
+            [
+                1.0 if ns.ground_domain == "agnd" else 0.0,
+                1.0 if ns.ground_domain == "pgnd" else 0.0,
+                1.0 if ns.is_high_speed else 0.0,
+                1.0 if ns.is_high_voltage else 0.0,
+                1.0 if ns.is_analog else 0.0,
+            ]
+            if ns is not None
+            else [0.0, 0.0, 0.0, 0.0, 0.0]
+        )
+        net_feats.append(one_hot + [math.log1p(n_pads), conf] + extra)
+    net_tensor = torch.tensor(net_feats, dtype=torch.float32) if net_feats else torch.zeros((0, net_dim))
 
     return {
         "component": comp_tensor,
@@ -481,6 +549,7 @@ def encode_design(
     active_idx: int,
     placed_indices: list[int],
     edge_index: dict[str, torch.Tensor] | None = None,
+    semantics: DesignSemantics | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Encode a design into component embeddings for policy/value use.
 
@@ -494,7 +563,7 @@ def encode_design(
     """
     edges = edge_index if edge_index is not None else build_graph_edges(design)
     return encode_node_features(
-        build_node_features(design),
+        build_node_features(design, semantics=semantics),
         encoder,
         active_idx,
         placed_indices,

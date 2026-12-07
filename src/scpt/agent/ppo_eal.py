@@ -316,6 +316,7 @@ class PPOEALTrainer:
         # Warmup counter, AMP precision, rollout/KL controls, and optional frozen BC reference policy.
         self.critic_warmup_iters: int = int(getattr(cfg, "critic_warmup_iters", 0))
         self.kl_coef: float = float(getattr(cfg, "kl_coef", 0.0))
+        self.normalize_loss_by_lambda: bool = bool(getattr(cfg, "normalize_loss_by_lambda", False))
         self.finish_episode: bool = bool(getattr(cfg, "finish_episode", False))
         max_steps_raw = getattr(cfg, "max_steps_per_iter", None)
         self.max_steps_per_iter: int | None = int(max_steps_raw) if max_steps_raw is not None else None
@@ -613,7 +614,8 @@ class PPOEALTrainer:
                 out_term["critic_ctx"] = build_critic_context(len(design.get("components", [])), len(placed_indices))
                 return out_term
 
-            node_features = build_node_features(design)
+            semantics = env.current_semantics() if hasattr(env, "current_semantics") else None
+            node_features = build_node_features(design, semantics=semantics)
             edge_key = (id(env), len(design.get("components", [])), len(design.get("nets", [])))
             edge_index = self._env_edges.get(edge_key)
             if edge_index is None:
@@ -634,7 +636,7 @@ class PPOEALTrainer:
             try:
                 from scpt.training.data import build_pair_features
 
-                pair_features = build_pair_features(design, active_idx, placed_indices)
+                pair_features = build_pair_features(design, active_idx, placed_indices, semantics=semantics)
                 if pair_features.shape[-1] == self.cfg.pair_dim:
                     F_pair = pair_features.to(device=self.device)
                 elif pair_features.numel() > 0:
@@ -861,6 +863,7 @@ class PPOEALTrainer:
         # ------------------------------------------------------------------
         phi_c_estimates: dict[str, float] = {}
         j_c_pi_k: dict[str, float] = {}
+        constraint_applicable: dict[str, bool] = {}
         constraint_advs_dict: dict[str, torch.Tensor] = {}
         constraint_returns: dict[str, torch.Tensor] = {}
         for name in self.cfg.constraint_names:
@@ -878,20 +881,33 @@ class PPOEALTrainer:
                 [_to_scalar(s.get(name, 0.0)) for s in self.buffer.costs],
                 device=self.device,
             )
-            j_c = float((costs_tensor * legal_flags).sum() / legal_count)
-            j_c_pi_k[name] = j_c
+            active_key = f"{name}_active"
+            has_active_flags = any(active_key in s for s in self.buffer.costs)
             budget = self.cfg.constraint_budgets.get(name, 0.0)
-            # Dual signal: measured per-step cost minus budget.
-            #
-            # The previous estimator, j_c + (1/(1-gamma)) * mean(A_c) - b,
-            # multiplied the cost critic's *bias* by 1/(1-gamma) = 100.  Under
-            # the current policy the true mean advantage is ~0, so that term
-            # carried no information about constraint satisfaction — in the
-            # Kaggle run it made up >99% of phi and drove lambda up linearly
-            # even while eval clearance cost was exactly 0.  The policy-side
-            # constraint gradient still uses A_c (below); only the dual ascent
-            # signal is changed here.
-            phi = j_c - budget
+            if has_active_flags:
+                # Sparse domain constraint (e.g. c_decap, c_protection, c_domain_sep):
+                # average strictly over active rule instances so per-instance j_c matches
+                # expert p90 budgets across all board sizes, and freeze dual ascent on
+                # boards where the rule has 0 instances.
+                active_flags = torch.tensor(
+                    [_to_scalar(s.get(active_key, 0.0)) for s in self.buffer.costs],
+                    dtype=torch.float32,
+                    device=self.device,
+                ) * legal_flags
+                active_count = float(active_flags.sum().item())
+                if active_count > 0.0:
+                    j_c = float((costs_tensor * active_flags).sum().item() / active_count)
+                    phi = j_c - budget
+                    constraint_applicable[name] = True
+                else:
+                    j_c = 0.0
+                    phi = 0.0
+                    constraint_applicable[name] = False
+            else:
+                j_c = float((costs_tensor * legal_flags).sum() / legal_count)
+                phi = j_c - budget
+                constraint_applicable[name] = True
+            j_c_pi_k[name] = j_c
             phi_c_estimates[name] = phi
 
         # Pre-normalize constraint advantages for policy gradient.
@@ -905,6 +921,10 @@ class PPOEALTrainer:
         legal_mask = legal_flags.bool()
         for cname in self.cfg.constraint_names:
             c_adv_raw = constraint_advs_dict[cname]
+            if not constraint_applicable.get(cname, True):
+                # Board had zero instances of this rule; avoid noisy critic bias in PG.
+                c_advs_norm_dict[cname] = torch.zeros_like(c_adv_raw)
+                continue
             # Take std only over entries corresponding to legal actions.
             c_adv_legal = c_adv_raw[legal_mask]
             if c_adv_legal.numel() > 1:
@@ -1144,10 +1164,16 @@ class PPOEALTrainer:
                     constraint_pen = constraint_pen + lambdas[cname] * c_surr
                 constraint_pen = constraint_pen / num_constraints
 
-                # Normalise by (1 + mean λ) so the policy objective stays O(1)
-                # however large λ gets (standard PPO-Lagrangian scaling).
-                lam_scale = 1.0 + sum(float(v) for v in lambdas_float.values()) / num_constraints
-                policy_loss = ((-surr + constraint_pen) / lam_scale).mean()
+                # Optional (1 + mean λ) loss normalization. Disabled by default in v4
+                # because dividing (-surr + constraint_pen) by (1 + λ̄) shrinks reward
+                # gradients (1 + λ̄)x and implicitly amplifies kl_coef by the same factor,
+                # freezing PPO updates when λ saturates. Gradient clipping (max_norm=0.5)
+                # + target_kl keep updates bounded while preserving the true 1 : λ trade-off.
+                if self.normalize_loss_by_lambda:
+                    lam_scale = 1.0 + sum(float(v) for v in lambdas_float.values()) / num_constraints
+                    policy_loss = ((-surr + constraint_pen) / lam_scale).mean()
+                else:
+                    policy_loss = (-surr + constraint_pen).mean()
 
                 # Optional KL-to-BC anchor: keeps PPO tethered to the BC prior
                 # while still allowing genuine reward/constraint improvements.
@@ -1221,7 +1247,7 @@ class PPOEALTrainer:
         # Dual update (once per outer iteration; skipped during critic warmup)
         # ------------------------------------------------------------------
         if not is_warmup:
-            self.dual_updater.update(phi_c_estimates)
+            self.dual_updater.update(phi_c_estimates, applicable=constraint_applicable)
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()

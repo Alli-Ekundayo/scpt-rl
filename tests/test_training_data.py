@@ -168,8 +168,9 @@ def test_build_pair_features_returns_14_dims():
         {"component_idx": 1, "position": [13.0, 14.0], "rotation_deg": 0.0, "bottom_layer": False},
     ]
 
+    from scpt.training.data import DEFAULT_PAIR_DIM
     feats = build_pair_features(design, active_idx=0, placed_indices=[1])
-    assert feats.shape == (1, 14)
+    assert feats.shape == (1, DEFAULT_PAIR_DIM)
     assert feats[0, 0].item() == 1.0
     assert feats[0, 1].item() == 1.0
     assert feats[0, 9].item() > 0.0

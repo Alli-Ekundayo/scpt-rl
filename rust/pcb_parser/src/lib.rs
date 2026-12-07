@@ -4,14 +4,32 @@ pub mod geometry;
 pub mod ir;
 
 /// Load a KiCad `.kicad_pcb` file and return SCPT's canonical `PcbDesign` as
-/// a JSON string. Python callers should `json.loads` the result to get a
-/// nested dict.
+/// a JSON string. If a sibling `.kicad_sch` file exists (or `sch_path` is
+/// supplied), schematic pin types and names are automatically merged in.
 #[pyfunction]
-fn load_kicad_pcb(path: &str) -> PyResult<String> {
+#[pyo3(signature = (path, sch_path=None))]
+fn load_kicad_pcb(path: &str, sch_path: Option<&str>) -> PyResult<String> {
     let src = std::fs::read_to_string(path)
         .map_err(|e| pyo3::exceptions::PyIOError::new_err(format!("{path}: {e}")))?;
-    let bo = kicad_parser::parse_pcb_to_output(&src, path, None, None)
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("parse error: {e}")))?;
+    let inferred_sch = if sch_path.is_none() {
+        let p = std::path::Path::new(path).with_extension("kicad_sch");
+        if p.is_file() {
+            Some(p.to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let eff_sch_path = sch_path.or(inferred_sch.as_deref());
+    let sch_content = eff_sch_path.and_then(|sp| std::fs::read_to_string(sp).ok());
+    let bo = kicad_parser::parse_pcb_to_output(
+        &src,
+        path,
+        sch_content.as_deref(),
+        eff_sch_path,
+    )
+    .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("parse error: {e}")))?;
     let design = ir::adapter::board_output_to_pcb_design(bo);
     design
         .to_json()

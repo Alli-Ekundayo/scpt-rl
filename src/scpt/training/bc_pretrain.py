@@ -90,6 +90,23 @@ def augment_design_d4(design: dict[str, Any], k_rot: int = 0, flip_x: bool = Fal
         "h": new_h,
     }
 
+    def _transform_pt(pt: list[float] | tuple[float, ...]) -> list[float]:
+        u = float(pt[0]) - cx
+        v = float(pt[1]) - cy
+        if flip_x:
+            u = -u
+        u2, v2 = _d4_rotate_uv(u, v, k)
+        return [cx + u2, cy + v2]
+
+    # Transform board outline and keep-out polygons identically so hard keepout
+    # masks stay exact across all 8 D4 symmetries.
+    outline = aug.get("board", {}).get("outline")
+    if isinstance(outline, dict) and outline.get("points"):
+        outline["points"] = [_transform_pt(pt) for pt in outline["points"]]
+    for ko in aug.get("board", {}).get("keepouts", []):
+        if isinstance(ko, dict) and isinstance(ko.get("polygon"), dict) and ko["polygon"].get("points"):
+            ko["polygon"]["points"] = [_transform_pt(pt) for pt in ko["polygon"]["points"]]
+
     if flip_x:
         for comp in aug.get("components", []):
             fp = comp.get("footprint", {})
@@ -208,8 +225,10 @@ class BCDataset:
             encode_action,
             filter_placeable_order,
             nearest_rotation_index,
+            resolve_placement_schedule,
         )
         from scpt.model.gnn_encoder import build_graph_edges, build_node_features, placed_positions_xy
+        from scpt.semantics import annotate_design_semantics
         from scpt.training.data import area_descending_cluster_order, build_pair_features, functional_clusters
 
         components = design.get("components", [])
@@ -217,16 +236,18 @@ class BCDataset:
             return None
 
         filter_non_comps = bool(getattr(self.cfg, "filter_non_components", True))
+        lock_mech = bool(getattr(self.cfg, "lock_mechanical_parts", False))
+        parent_first = bool(getattr(self.cfg, "parent_first_ordering", True))
         raw_order = list(design.get("placement", {}).get("placement_order") or [])
         if not raw_order:
             cluster_ids = functional_clusters(design)
             raw_order = area_descending_cluster_order(design, cluster_ids)
             design = dict(design)
             design["placement"] = {**design.get("placement", {}), "placement_order": raw_order}
-        order = filter_placeable_order(design, filter_non_components=filter_non_comps)
+        base_valid = filter_placeable_order(design, filter_non_components=filter_non_comps)
 
         # Strip excluded non-component pad refs from nets (matching PcbPlacementEnv).
-        placeable_set = set(order)
+        placeable_set = set(base_valid)
         if len(placeable_set) < len(components):
             design = dict(design)
             design["nets"] = [
@@ -239,6 +260,15 @@ class BCDataset:
                 }
                 for net in design.get("nets", [])
             ]
+
+        semantics = annotate_design_semantics(design)
+        locked_indices, order = resolve_placement_schedule(
+            design,
+            semantics,
+            filter_non_components=filter_non_comps,
+            lock_mechanical_parts=lock_mech,
+            parent_first_ordering=parent_first,
+        )
 
         bounds = design.get("board", {}).get("bounds", {"x": 0, "y": 0, "w": 100, "h": 100})
         max_grid_cells = getattr(self.cfg, "max_grid_cells", None)
@@ -254,7 +284,16 @@ class BCDataset:
 
         min_spacing = float(getattr(self.cfg, "min_spacing_mm", 0.2))
         n_rotations = max(1, int(getattr(self.cfg, "n_rotations", 1)))
-        mask_geometry = str(getattr(self.cfg, "mask_geometry", "pad_hull"))
+        mask_geometry = str(getattr(self.cfg, "mask_geometry", "courtyard_fallback"))
+        edge_clearance_mm = float(getattr(self.cfg, "edge_clearance_mm", 0.0))
+        enforce_keepouts = bool(getattr(self.cfg, "enforce_keepouts", True))
+        enforce_edge_parts = bool(getattr(self.cfg, "enforce_edge_parts", False))
+        edge_io_band_mm = float(getattr(self.cfg, "edge_io_band_mm", 3.5))
+        hv_creepage_mm = (
+            float(getattr(self.cfg, "hv_creepage_mm", 2.0))
+            if bool(getattr(self.cfg, "enforce_hv_creepage", False))
+            else 0.0
+        )
         n_skipped = 0
         n_unmasked_expert = 0
         edge_index = build_graph_edges(design)
@@ -272,6 +311,18 @@ class BCDataset:
         steps: list[dict] = []
         placed_comp_indices: list[int] = []
         placed_cells_by_side: set[tuple[bool, int]] = set()
+
+        # Pre-place enclosure-locked parts before step 0 (matches PcbPlacementEnv.reset()).
+        for li in locked_indices:
+            lp = expert_positions[li] if li < len(expert_positions) else None
+            if lp is None:
+                continue
+            progressive_positions[li] = lp
+            placed_comp_indices.append(li)
+            lxy = lp.get("position", [0.0, 0.0])
+            lcx = max(0, min(W - 1, int((float(lxy[0]) - bounds["x"]) / res)))
+            lcy = max(0, min(H - 1, int((float(lxy[1]) - bounds["y"]) / res)))
+            placed_cells_by_side.add((bool(lp.get("bottom_layer", False)), lcy * W + lcx))
 
         for comp_idx in order:
             comp = components[comp_idx]
@@ -307,6 +358,12 @@ class BCDataset:
                         n_rotations=n_rotations,
                         active_bottom_layer=expert_bot,
                         mask_geometry=mask_geometry,
+                        semantics=semantics,
+                        edge_clearance_mm=edge_clearance_mm,
+                        enforce_keepouts=enforce_keepouts,
+                        enforce_edge_parts=enforce_edge_parts,
+                        edge_io_band_mm=edge_io_band_mm,
+                        hv_creepage_mm=hv_creepage_mm,
                     )
                 )
             except Exception as exc:
@@ -328,8 +385,8 @@ class BCDataset:
                 action_mask[expert_action] = 1.0
                 n_unmasked_expert += 1
 
-            node_features = build_node_features(step_design)
-            raw_pair = build_pair_features(step_design, comp_idx, placed_comp_indices)
+            node_features = build_node_features(step_design, semantics=semantics)
+            raw_pair = build_pair_features(step_design, comp_idx, placed_comp_indices, semantics=semantics)
             if raw_pair.shape[-1] == pair_dim:
                 F_pair = raw_pair
             else:

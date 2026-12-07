@@ -40,15 +40,29 @@ pub fn board_output_to_pcb_design(bo: BoardOutput) -> PcbDesign {
         .map(convert_component)
         .collect::<Vec<_>>();
 
-    // Build lookup tables for net pad-ref resolution.
+    // Build direct pad-to-net index from `bo.components[i].pins[j].net_id`.
+    // Resolving directly from `(comp_idx, pad_idx)` avoids collisions when
+    // multiple pads share a pin number (e.g. QFN thermal/GND pads or empty
+    // pin numbers) and guarantees every pad maps to its exact index.
+    let mut pads_by_net_id: HashMap<u32, Vec<PadRef>> = HashMap::new();
+    for (i, c) in bo.components.iter().enumerate() {
+        for (j, p) in c.pins.iter().enumerate() {
+            if p.net_id != 0 {
+                pads_by_net_id
+                    .entry(p.net_id)
+                    .or_default()
+                    .push(PadRef(i, j));
+            }
+        }
+    }
+
+    // Fallback lookup from `(ref_des, pin_number)` -> `pad_idx` for any
+    // synthetic BoardOutput fixtures that populate `member_pins` without `pin.net_id`.
     let ref_des_to_comp_idx: HashMap<&str, usize> = components
         .iter()
         .enumerate()
         .map(|(i, c)| (c.ref_des.as_str(), i))
         .collect();
-    // Build a lookup from (component_idx, pin_number) → pad_idx within the
-    // ORIGINAL ComponentRecord. kicad_parser's PinReference uses (ref_des,
-    // pin_number) so we need pin_number to resolve to SCPT's PadRef.
     let pad_idx_by_pin_number: HashMap<(usize, &str), usize> = bo
         .components
         .iter()
@@ -64,7 +78,7 @@ pub fn board_output_to_pcb_design(bo: BoardOutput) -> PcbDesign {
     let nets = bo
         .nets
         .iter()
-        .map(|n| convert_net(n, &ref_des_to_comp_idx, &pad_idx_by_pin_number))
+        .map(|n| convert_net(n, &pads_by_net_id, &ref_des_to_comp_idx, &pad_idx_by_pin_number))
         .collect::<Vec<_>>();
 
     // Netclasses: kicad_parser doesn't surface class *definitions*
@@ -103,9 +117,23 @@ fn convert_board_geometry(bo: &BoardOutput) -> BoardGeometry {
         .board_geometry
         .keepout_zones
         .iter()
-        .map(|kz| Keepout {
-            polygon: polygon_from_points(&kz.polygon),
-            layers: layer_set_from_keepout(kz),
+        .map(|kz| {
+            // A zone forbids component placement if it explicitly disallows footprints
+            // or pads (KiCad 6+), OR (KiCad 5 fallback) disallows all three of
+            // tracks, vias, and copper pours (typical antenna / mechanical keepout).
+            let forbids_placement = kz.keepout_footprints
+                || kz.keepout_pads
+                || (kz.keepout_tracks && kz.keepout_vias && kz.keepout_copperpour);
+            Keepout {
+                polygon: polygon_from_points(&kz.polygon),
+                layers: layer_set_from_keepout(kz),
+                forbids_tracks: kz.keepout_tracks,
+                forbids_vias: kz.keepout_vias,
+                forbids_pads: kz.keepout_pads,
+                forbids_copperpour: kz.keepout_copperpour,
+                forbids_footprints: kz.keepout_footprints,
+                forbids_placement,
+            }
         })
         .collect();
     BoardGeometry {
@@ -147,24 +175,30 @@ fn convert_pad(pr: &PinRecord) -> Pad {
         layers: layers_from_pad_type(&pr.pad_type, &pr.pad_shape),
         electrical_proxy: pin_electrical_proxy(&pr.electrical_type),
         electrical_proxy_confidence: confidence_for(&pr.electrical_type),
+        pin_number: Some(pr.pin_number.clone()).filter(|s| !s.is_empty()),
+        pin_name: pr.pin_name.clone().filter(|s| !s.is_empty()),
     }
 }
 
 fn convert_net(
     nr: &NetRecord,
+    pads_by_net_id: &HashMap<u32, Vec<PadRef>>,
     ref_des_to_idx: &HashMap<&str, usize>,
     pad_idx_by_pin_number: &HashMap<(usize, &str), usize>,
 ) -> Net {
-    let pads: Vec<PadRef> = nr
-        .member_pins
-        .iter()
-        .filter_map(|pr| {
-            let &comp_idx = ref_des_to_idx.get(pr.ref_des.as_str())?;
-            let key = (comp_idx, pr.pin_number.as_str());
-            let &pad_idx = pad_idx_by_pin_number.get(&key)?;
-            Some(PadRef(comp_idx, pad_idx))
-        })
-        .collect();
+    let pads: Vec<PadRef> = if let Some(direct) = pads_by_net_id.get(&nr.id) {
+        direct.clone()
+    } else {
+        nr.member_pins
+            .iter()
+            .filter_map(|pr| {
+                let &comp_idx = ref_des_to_idx.get(pr.ref_des.as_str())?;
+                let key = (comp_idx, pr.pin_number.as_str());
+                let &pad_idx = pad_idx_by_pin_number.get(&key)?;
+                Some(PadRef(comp_idx, pad_idx))
+            })
+            .collect()
+    };
     let (role, confidence) = net_role_from_category(&nr.category);
     Net {
         name: nr.name.clone(),
@@ -214,12 +248,24 @@ fn rect_from_bbox(bb: &kicad_parser::BoundingBox) -> Rect {
     }
 }
 
-fn layer_set_from_keepout(_kz: &KeepoutZoneRecord) -> LayerSet {
+fn layer_set_from_keepout(kz: &KeepoutZoneRecord) -> LayerSet {
     let mut s = std::collections::BTreeSet::new();
-    // Keepout zones typically apply to all layers; represent as F_Cu + B_Cu
-    // (a proper "all layers" representation would need a richer type).
-    s.insert(Layer("F_Cu".into()));
-    s.insert(Layer("B_Cu".into()));
+    let low = kz.layer.to_ascii_lowercase();
+    if low.contains("all") || low.contains('*') || low.contains("f&b") {
+        s.insert(Layer("F_Cu".into()));
+        s.insert(Layer("B_Cu".into()));
+    } else {
+        if low.contains("f.cu") || low.contains("front") || low.contains("top") {
+            s.insert(Layer("F_Cu".into()));
+        }
+        if low.contains("b.cu") || low.contains("back") || low.contains("bot") {
+            s.insert(Layer("B_Cu".into()));
+        }
+        if s.is_empty() {
+            s.insert(Layer("F_Cu".into()));
+            s.insert(Layer("B_Cu".into()));
+        }
+    }
     LayerSet(s)
 }
 
@@ -631,5 +677,48 @@ mod tests {
         // U_BIG (6x6 = 36 mm^2) MUST be placed before R_SMALL (1x1 = 1 mm^2)
         // despite unordered fp_line courtyard segments.
         assert_eq!(d.placement.placement_order, vec![1, 0]);
+    }
+
+    #[test]
+    fn test_unquoted_numeric_pad_numbers_preserve_distinct_pad_indices() {
+        // KiCad 4/5 files emit unquoted integer pad numbers: `(pad 1 smd ...)`, `(pad 2 smd ...)`.
+        // Previously `get_string_arg(0)` returned "" for numeric tokens and collapsed every
+        // net reference to the component's last pad index.
+        const KICAD5_PCB: &str = r#"
+(kicad_pcb (version 20171130) (host pcbnew)
+  (layers
+    (0 F.Cu signal)
+    (31 B.Cu signal)
+  )
+  (net 0 "")
+  (net 1 N_A)
+  (net 2 N_B)
+  (module Resistors_SMD:R_0603 (layer F.Cu) (at 10 10 0)
+    (fp_text reference R1 (at 0 0) (layer F.SilkS))
+    (fp_text value 100 (at 0 1) (layer F.Fab))
+    (pad 1 smd rect (at -1 0) (size 0.8 0.8) (layers F.Cu F.Paste F.Mask) (net 1 N_A))
+    (pad 2 smd rect (at 1 0) (size 0.8 0.8) (layers F.Cu F.Paste F.Mask) (net 2 N_B))
+  )
+  (module Resistors_SMD:R_0603 (layer F.Cu) (at 20 10 0)
+    (fp_text reference R2 (at 0 0) (layer F.SilkS))
+    (fp_text value 220 (at 0 1) (layer F.Fab))
+    (pad 1 smd rect (at -1 0) (size 0.8 0.8) (layers F.Cu F.Paste F.Mask) (net 1 N_A))
+    (pad 2 smd rect (at 1 0) (size 0.8 0.8) (layers F.Cu F.Paste F.Mask) (net 2 N_B))
+  )
+  (gr_line (start 0 0) (end 30 0) (layer Edge.Cuts) (width 0.1))
+  (gr_line (start 30 0) (end 30 20) (layer Edge.Cuts) (width 0.1))
+  (gr_line (start 30 20) (end 0 20) (layer Edge.Cuts) (width 0.1))
+  (gr_line (start 0 20) (end 0 0) (layer Edge.Cuts) (width 0.1))
+)
+"#;
+        let bo = parse_pcb_to_output(KICAD5_PCB, "kicad5.kicad_pcb", None, None).unwrap();
+        assert_eq!(bo.components[0].pins[0].pin_number, "1");
+        assert_eq!(bo.components[0].pins[1].pin_number, "2");
+        assert_eq!(bo.components[0].value, "100");
+        let d = board_output_to_pcb_design(bo);
+        let na = d.nets.iter().find(|n| n.name == "N_A").unwrap();
+        let nb = d.nets.iter().find(|n| n.name == "N_B").unwrap();
+        assert_eq!(na.pads, vec![PadRef(0, 0), PadRef(1, 0)]);
+        assert_eq!(nb.pads, vec![PadRef(0, 1), PadRef(1, 1)]);
     }
 }

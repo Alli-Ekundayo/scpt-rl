@@ -159,8 +159,16 @@ def eval_bc_details(
             max_grid_cells=getattr(cfg.env, "max_grid_cells", None),
             min_spacing_mm=cfg.env.min_spacing_mm,
             n_rotations=n_rotations,
-            mask_geometry=getattr(cfg.env, "mask_geometry", "pad_hull"),
+            mask_geometry=getattr(cfg.env, "mask_geometry", "courtyard_fallback"),
             filter_non_components=bool(getattr(cfg.env, "filter_non_components", True)),
+            lock_mechanical_parts=bool(getattr(cfg.env, "lock_mechanical_parts", False)),
+            parent_first_ordering=bool(getattr(cfg.env, "parent_first_ordering", True)),
+            edge_clearance_mm=float(getattr(cfg.env, "edge_clearance_mm", 0.0)),
+            enforce_keepouts=bool(getattr(cfg.env, "enforce_keepouts", True)),
+            enforce_edge_parts=bool(getattr(cfg.env, "enforce_edge_parts", False)),
+            edge_io_band_mm=float(getattr(cfg.env, "edge_io_band_mm", 3.5)),
+            enforce_hv_creepage=bool(getattr(cfg.env, "enforce_hv_creepage", False)),
+            hv_creepage_mm=float(getattr(cfg.env, "hv_creepage_mm", 2.0)),
             d=model_d,
             pair_dim=model_pair_dim,
             epochs=1,
@@ -299,19 +307,12 @@ def main(argv: list[str] | None = None) -> dict:
 
     if board_paths:
         try:
-            from scpt.env.pcb_env import EnvConfig, PcbPlacementEnv
-            env_cfg = EnvConfig(
-                grid_resolution_mm=cfg.env.grid_resolution_mm,
-                max_grid_cells=getattr(cfg.env, "max_grid_cells", None),
-                min_spacing_mm=cfg.env.min_spacing_mm,
-                n_rotations=n_rotations,
-                mask_geometry=getattr(cfg.env, "mask_geometry", "pad_hull"),
-                filter_non_components=bool(getattr(cfg.env, "filter_non_components", True)),
-                normalize_hpwl_by_expert=bool(getattr(cfg.env, "normalize_hpwl_by_expert", True)),
-                clearance_excess_over_expert=bool(getattr(cfg.env, "clearance_excess_over_expert", True)),
-                infeasible_penalty=getattr(cfg.env, "infeasible_penalty", 15.0),
-                spread_shaping_weight=getattr(cfg.env, "spread_shaping_weight", 0.1),
-            )
+            from scpt.env.pcb_env import PcbPlacementEnv, env_config_from_ns
+            from scpt.rules import evaluate_board_rules
+            env_cfg = env_config_from_ns(cfg.env)
+            env_cfg.n_rotations = n_rotations
+            all_policy_rule_scores: list[dict[str, Any]] = []
+            all_expert_rule_scores: list[dict[str, Any]] = []
             for board_path in board_paths:
                 board_ep_rewards: list[float] = []
                 board_ep_step_rewards: list[float] = []
@@ -327,12 +328,17 @@ def main(argv: list[str] | None = None) -> dict:
                 board_stoch_costs: dict[str, list[float]] = {}
                 try:
                     env = PcbPlacementEnv(board_path, env_cfg)
+                    greedy_design_json: str | None = None
+                    greedy_design_dict: dict[str, Any] | None = None
                     if run_greedy:
                         for ep_idx in range(n_greedy):
                             ep = evaluate_episode(
                                 policy, encoder, env, model_d, model_pair_dim,
                                 stochastic=False, precision=args.precision,
                             )
+                            if ep_idx == 0:
+                                greedy_design_json = json.dumps(env.current_design())
+                                greedy_design_dict = json.loads(greedy_design_json)
                             board_ep_rewards.append(ep["reward"])
                             board_ep_step_rewards.append(ep["mean_step_reward"])
                             if not ep["infeasible"]:
@@ -430,6 +436,19 @@ def main(argv: list[str] | None = None) -> dict:
                         "placed_fraction": (sum(board_placed_fracs) / len(board_placed_fracs)) if board_placed_fracs else 1.0,
                         "mean_costs": {k: sum(v) / len(v) for k, v in board_ep_costs.items()},
                     }
+                    if greedy_design_dict is not None:
+                        pol_rules = evaluate_board_rules(
+                            greedy_design_dict, semantics=env.current_semantics(), cfg=env._rule_cfg
+                        )
+                        exp_rules = evaluate_board_rules(
+                            json.loads(env._expert_json), semantics=env.current_semantics(), cfg=env._rule_cfg
+                        )
+                        board_entry["rule_scorecard"] = {
+                            "policy": pol_rules,
+                            "expert": exp_rules,
+                        }
+                        all_policy_rule_scores.append(pol_rules)
+                        all_expert_rule_scores.append(exp_rules)
                     if args.random_episodes > 0:
                         board_entry["random_baseline"] = evaluate_random_baseline(
                             env, n_episodes=args.random_episodes, seed=args.seed
@@ -445,7 +464,12 @@ def main(argv: list[str] | None = None) -> dict:
                         import time
                         try:
                             from scpt.rust_bridge.router_client import route
-                            design_json = json.dumps(env.current_design())
+                            if greedy_design_json is not None:
+                                design_json = greedy_design_json
+                                routed_mode = "greedy"
+                            else:
+                                design_json = json.dumps(env.current_design())
+                                routed_mode = "stochastic"
                             t_route_0 = time.perf_counter()
                             routed_json = route(
                                 design_json,
@@ -456,10 +480,14 @@ def main(argv: list[str] | None = None) -> dict:
                             routed_data = json.loads(routed_json)
                             r_stats = routed_data.get("routes", {}).get("stats", {})
                             r_stats["route_time_s"] = round(t_route, 3)
+                            r_stats["routed_mode"] = routed_mode
                             board_entry["routing_stats"] = r_stats
                             logger.info(
-                                "  %s routed: completion=%.1f%% wirelength=%.1fmm vias=%d time=%.2fs",
+                                "  %s routed [%s]: %d/%d nets (%.1f%%) wirelength=%.1fmm vias=%d time=%.2fs",
                                 Path(board_path).name,
+                                routed_mode,
+                                r_stats.get("num_routed_nets", 0),
+                                r_stats.get("total_nets", 0),
                                 r_stats.get("completion_rate", 0.0) * 100.0,
                                 r_stats.get("wirelength_mm", 0.0),
                                 r_stats.get("num_vias", 0),
@@ -474,6 +502,40 @@ def main(argv: list[str] | None = None) -> dict:
                     board_results.append({"board": board_path, "error": str(e)})
         except ImportError as e:
             logger.warning("pcb_parser not available (%s) — skipping RL eval", e)
+
+    # Aggregate per-rule PCB scorecard (Policy vs Expert across applicable boards).
+    rule_scorecard_summary: dict[str, Any] = {}
+    if board_paths and locals().get("all_policy_rule_scores"):
+        pol_list = locals()["all_policy_rule_scores"]
+        exp_list = locals()["all_expert_rule_scores"]
+        rule_specs = [
+            ("edge_clearance_viol_mm", "n_edge_checked", "Edge clearance viol", "mm"),
+            ("keepout_overlap_mm2", "n_keepout_zones", "Keepout overlap", "mm²"),
+            ("edge_io_mean_mm", "n_edge_io", "Edge-IO edge dist", "mm"),
+            ("decap_mean_dist_mm", "n_decap", "Decap -> IC power pin", "mm"),
+            ("bulk_cap_mean_dist_mm", "n_bulk_cap", "Bulk cap -> reg/conn", "mm"),
+            ("protection_mean_dist_mm", "n_protection", "Protection -> conn", "mm"),
+            ("protection_order_viol_rate", "n_protection_order_checked", "Prot order viol rate", "frac"),
+            ("domain_hull_overlap_frac", "n_analog", "Domain hull overlap", "frac"),
+            ("domain_intrusion_rate", "n_analog", "Domain intrusion rate", "frac"),
+            ("crystal_mean_dist_mm", "n_crystal", "Crystal -> IC pin", "mm"),
+            ("diff_pair_asym_mm", "n_diff_pairs", "Diff-pair asym", "mm"),
+            ("orient_inconsistency", "n_edge_checked", "Orient inconsistency", "frac"),
+        ]
+        for key, ckey, label, unit in rule_specs:
+            p_vals = [float(s[key]) for s in pol_list if s.get(key) is not None and int(s.get(ckey, 1)) > 0]
+            e_vals = [float(s[key]) for s in exp_list if s.get(key) is not None and int(s.get(ckey, 1)) > 0]
+            if p_vals and e_vals:
+                p_mean = sum(p_vals) / len(p_vals)
+                e_mean = sum(e_vals) / len(e_vals)
+                rule_scorecard_summary[key] = {
+                    "label": label,
+                    "unit": unit,
+                    "n_boards": len(e_vals),
+                    "policy_mean": round(p_mean, 4),
+                    "expert_mean": round(e_mean, 4),
+                    "ratio_vs_expert": round(p_mean / e_mean, 3) if e_mean > 1e-6 else None,
+                }
 
     # Aggregate.
     results: dict[str, Any] = {
@@ -494,6 +556,7 @@ def main(argv: list[str] | None = None) -> dict:
         "checkpoint_lambdas": ckpt_lambdas,
         "constraint_names": constraint_names,
         "mean_costs": {k: sum(v) / len(v) for k, v in all_costs.items()},
+        "rule_scorecard": rule_scorecard_summary,
         "per_board": board_results,
     }
     if run_stoch and stoch_all_rewards:
@@ -566,6 +629,15 @@ def _print_summary(results: dict) -> None:
                 f"    {Path(b['board']).name:35s} | HPWL={hpwl_col}mm ({hr:6s})"
                 f" | crtyd={ov:>6s}mm² pad={pov:>5s}mm² (exp {b.get('expert_overlap_mm2') or 0:4.1f}){rb_s}{inf_s}"
             )
+    if results.get("rule_scorecard"):
+        print("  Per-Rule PCB Scorecard (Greedy Policy vs Expert):")
+        print(f"    {'Rule':24s} {'N':>3s} | {'Policy':>8s} {'Expert':>8s} {'Pol/Exp':>8s}  (unit)")
+        for entry in results["rule_scorecard"].values():
+            ratio_s = f"{entry['ratio_vs_expert']:.2f}x" if entry.get("ratio_vs_expert") is not None else "   n/a"
+            print(
+                f"    {entry['label']:24s} {entry['n_boards']:3d} | "
+                f"{entry['policy_mean']:8.3f} {entry['expert_mean']:8.3f} {ratio_s:>8s}  ({entry['unit']})"
+            )
     if results["checkpoint_lambdas"]:
         print("  Lambdas (at checkpoint):")
         for k, v in results["checkpoint_lambdas"].items():
@@ -577,8 +649,11 @@ def _print_summary(results: dict) -> None:
             if "routing_stats" in b:
                 rs = b["routing_stats"]
                 b_name = Path(b["board"]).name
+                mode_tag = rs.get("routed_mode", "greedy")
+                n_r = rs.get("num_routed_nets", 0)
+                n_t = rs.get("total_nets", 0)
                 print(
-                    f"    {b_name:25s} | Completion: {rs.get('completion_rate', 0.0)*100.0:5.1f}% | "
+                    f"    {b_name:28s} [{mode_tag:6s}] | Nets: {n_r:3d}/{n_t:<3d} ({rs.get('completion_rate', 0.0)*100.0:5.1f}%) | "
                     f"WL: {rs.get('wirelength_mm', 0.0):6.1f}mm | Vias: {rs.get('num_vias', 0):3d} | "
                     f"Time: {rs.get('route_time_s', 0.0):.2f}s"
                 )

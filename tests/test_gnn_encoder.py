@@ -63,14 +63,15 @@ def _make_design():
 # ---------------------------------------------------------------------------
 
 def test_build_features_shape():
+    from scpt.model.gnn_encoder import DEFAULT_NODE_DIMS
     d = _make_design()
     feats = build_node_features(d)
     assert "component" in feats
     assert "pad" in feats
     assert "net" in feats
-    assert feats["component"].shape == (2, 8)
-    assert feats["pad"].shape == (4, 4)
-    assert feats["net"].shape == (2, 6)
+    assert feats["component"].shape == (2, DEFAULT_NODE_DIMS["component"])
+    assert feats["pad"].shape == (4, DEFAULT_NODE_DIMS["pad"])
+    assert feats["net"].shape == (2, DEFAULT_NODE_DIMS["net"])
 
 
 def test_component_features_include_placed_flag():
@@ -117,11 +118,12 @@ def test_net_features_role_onehot():
 
 
 def test_empty_design():
+    from scpt.model.gnn_encoder import DEFAULT_NODE_DIMS
     d = {"components": [], "nets": [], "placement": {"positions": []}}
     feats = build_node_features(d)
-    assert feats["component"].shape == (0, 8)
-    assert feats["pad"].shape == (0, 4)
-    assert feats["net"].shape == (0, 6)
+    assert feats["component"].shape == (0, DEFAULT_NODE_DIMS["component"])
+    assert feats["pad"].shape == (0, DEFAULT_NODE_DIMS["pad"])
+    assert feats["net"].shape == (0, DEFAULT_NODE_DIMS["net"])
 
 
 # ---------------------------------------------------------------------------
@@ -129,7 +131,7 @@ def test_empty_design():
 # ---------------------------------------------------------------------------
 
 def test_encoder_output_shapes():
-    enc = HeteroPCBEncoder(node_dims={"component": 8, "pad": 4, "net": 6}, hidden=32)
+    enc = HeteroPCBEncoder(hidden=32)
     feats = build_node_features(_make_design())
     out = enc(feats)
     assert out["component"].shape == (2, 32)
@@ -189,7 +191,7 @@ def test_hash_float_is_deterministic():
 def test_encoder_output_norm_is_bounded_and_legacy_loads():
     """Output LayerNorm keeps ||z|| bounded O(sqrt(d)) and loads legacy checkpoints."""
     torch.manual_seed(0)
-    enc = HeteroPCBEncoder(node_dims={"component": 8, "pad": 4, "net": 6}, hidden=32)
+    enc = HeteroPCBEncoder(hidden=32)
     # Artificially scale linear weights by 100x — LayerNorm must still keep RMS ~1.
     with torch.no_grad():
         enc.projections["component"][2].weight.mul_(100.0)
@@ -197,14 +199,16 @@ def test_encoder_output_norm_is_bounded_and_legacy_loads():
     rms = out.pow(2).mean(dim=-1).sqrt()
     assert torch.allclose(rms, torch.ones_like(rms), atol=1e-2)
 
-    # Simulate legacy checkpoint without `.3.` LayerNorm keys, with 6-dim component
-    # projection, and without `mp_layers.*` keys.
+    # Simulate legacy checkpoint without `.3.` LayerNorm keys, with 6/4/6-dim
+    # projections, and without `mp_layers.*` keys.
     legacy_sd = {
         k: v for k, v in enc.state_dict().items()
         if ".3." not in k and not k.startswith("mp_layers.")
     }
     legacy_sd["projections.component.0.weight"] = legacy_sd["projections.component.0.weight"][:, :6].clone()
-    enc2 = HeteroPCBEncoder(node_dims={"component": 8, "pad": 4, "net": 6}, hidden=32)
+    legacy_sd["projections.pad.0.weight"] = legacy_sd["projections.pad.0.weight"][:, :4].clone()
+    legacy_sd["projections.net.0.weight"] = legacy_sd["projections.net.0.weight"][:, :6].clone()
+    enc2 = HeteroPCBEncoder(hidden=32)
     enc2.load_state_dict(legacy_sd, strict=True)
 
 

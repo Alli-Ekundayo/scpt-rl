@@ -13,14 +13,23 @@ re-serializes to JSON for geometry calls.
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import gymnasium as gym
 import numpy as np
 import pcb_parser
+
+from scpt.rules import RuleConfig, placement_keepout_boxes, step_domain_costs
+from scpt.semantics import (
+    DesignSemantics,
+    annotate_design_semantics,
+    parent_first_placement_order,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -84,11 +93,13 @@ class EnvConfig:
     # 1 = fixed 0 deg (legacy), 4 = {0, 90, 180, 270} deg.
     n_rotations: int = 1
     # Collision envelope used for the hard Minkowski-sum action mask:
-    # - "pad_hull": physical copper/pad envelope (prevents real copper overlap
-    #   while keeping dense boards like Blixten feasible; courtyard spacing is
-    #   enforced softly via Lagrangian c_clearance).
-    # - "courtyard": strict IPC courtyard AABB (legacy v2 behavior).
-    mask_geometry: str = "pad_hull"
+    # - "courtyard_fallback" (v4 default): strict same-side courtyard non-overlap
+    #   by default (0 mm² courtyard overlap on boards that fit), falling back to
+    #   "pad_hull" ONLY on steps where strict courtyard masking leaves 0 legal cells
+    #   (prevents deadlocks on ultra-dense / oversized-module boards like Blixten).
+    # - "courtyard": strict IPC courtyard AABB (no fallback).
+    # - "pad_hull": physical copper/pad envelope only (v3 behavior).
+    mask_geometry: str = "courtyard_fallback"
     # Filter non-electrical footprints (0-pad silkscreen logos and Vias:*
     # stitching-via footprints) from placement_order when electrical components exist.
     filter_non_components: bool = True
@@ -109,13 +120,134 @@ class EnvConfig:
     w_decap: float = 1.0
     w_therm: float = 1.0
     w_sym: float = 1.0
-    decap_radius_mm: float = 2.0
+    decap_radius_mm: float = 3.0
+    bulk_cap_radius_mm: float = 8.0
+    protection_radius_mm: float = 5.0
+    crystal_radius_mm: float = 5.0
     max_components: int = 10_000
     # Reward shaping weight for the centroid-spread penalty.
     # c_spread is in [0, 1] (0 = perfectly spread, 1 = point-mass).
     # A weight of 0.1 adds a term of at most 0.1 to the magnitude of the
     # per-step reward (which itself is O(-1) from normalized c_hpwl).
     spread_shaping_weight: float = 0.1
+    # --- v5 domain-aware PCB placement rules ---
+    # Lock enclosure-fixed parts (mounting holes, fiducials, displays, external/edge
+    # connectors) at their expert poses before step 0 so the policy places the
+    # remaining electrical circuitry cleanly around fixed mechanical interfaces.
+    lock_mechanical_parts: bool = False
+    # Place protection parts immediately after their connector (first when locked),
+    # and decaps/crystals/bulk caps immediately after their parent IC/regulator.
+    parent_first_ordering: bool = True
+    # Hard board-edge clearance inset (mm) for non-edge, non-mechanical parts.
+    edge_clearance_mm: float = 0.0
+    # Enforce board placement keepouts + derived RF module antenna keepouts & facing.
+    enforce_keepouts: bool = True
+    # Restrict unlocked edge-mounted parts (USB/RJ45/buttons/LEDs) to perimeter band.
+    enforce_edge_parts: bool = False
+    edge_io_band_mm: float = 3.5
+    # Enforce per-pair HV-LV creepage & elevated netclass clearances in the mask.
+    enforce_hv_creepage: bool = False
+    hv_creepage_mm: float = 2.0
+    # Gentle reward shaping for secondary soft rules (crystal, bulk cap) in r_tier2.
+    tier2_shaping_weight: float = 0.0
+    tier2_w_crystal: float = 1.0
+    tier2_w_bulk_cap: float = 0.5
+    tier2_w_thermal: float = 0.0
+
+
+def env_config_from_ns(env_ns: Any) -> EnvConfig:
+    """Build an ``EnvConfig`` from a YAML config namespace (``cfg.env``)."""
+    return EnvConfig(
+        grid_resolution_mm=float(getattr(env_ns, "grid_resolution_mm", 0.5)),
+        max_grid_cells=getattr(env_ns, "max_grid_cells", None),
+        min_spacing_mm=float(getattr(env_ns, "min_spacing_mm", 0.2)),
+        n_rotations=max(1, int(getattr(env_ns, "n_rotations", 1))),
+        mask_geometry=str(getattr(env_ns, "mask_geometry", "courtyard_fallback")),
+        filter_non_components=bool(getattr(env_ns, "filter_non_components", True)),
+        normalize_hpwl_by_expert=bool(getattr(env_ns, "normalize_hpwl_by_expert", True)),
+        clearance_excess_over_expert=bool(getattr(env_ns, "clearance_excess_over_expert", True)),
+        expert_cut_cost=float(getattr(env_ns, "expert_cut_cost", 1.0)),
+        infeasible_penalty=float(getattr(env_ns, "infeasible_penalty", 15.0)),
+        spread_shaping_weight=float(getattr(env_ns, "spread_shaping_weight", 0.1)),
+        decap_radius_mm=float(getattr(env_ns, "decap_radius_mm", 3.0)),
+        bulk_cap_radius_mm=float(getattr(env_ns, "bulk_cap_radius_mm", 8.0)),
+        protection_radius_mm=float(getattr(env_ns, "protection_radius_mm", 5.0)),
+        crystal_radius_mm=float(getattr(env_ns, "crystal_radius_mm", 5.0)),
+        lock_mechanical_parts=bool(getattr(env_ns, "lock_mechanical_parts", False)),
+        parent_first_ordering=bool(getattr(env_ns, "parent_first_ordering", True)),
+        edge_clearance_mm=float(getattr(env_ns, "edge_clearance_mm", 0.0)),
+        enforce_keepouts=bool(getattr(env_ns, "enforce_keepouts", True)),
+        enforce_edge_parts=bool(getattr(env_ns, "enforce_edge_parts", False)),
+        edge_io_band_mm=float(getattr(env_ns, "edge_io_band_mm", 3.5)),
+        enforce_hv_creepage=bool(getattr(env_ns, "enforce_hv_creepage", False)),
+        hv_creepage_mm=float(getattr(env_ns, "hv_creepage_mm", 2.0)),
+        tier2_shaping_weight=float(getattr(env_ns, "tier2_shaping_weight", 0.0)),
+        tier2_w_crystal=float(getattr(env_ns, "tier2_w_crystal", 1.0)),
+        tier2_w_bulk_cap=float(getattr(env_ns, "tier2_w_bulk_cap", 0.5)),
+        tier2_w_thermal=float(getattr(env_ns, "tier2_w_thermal", 0.0)),
+    )
+
+
+def resolve_placement_schedule(
+    design: dict,
+    semantics: DesignSemantics,
+    *,
+    filter_non_components: bool = True,
+    lock_mechanical_parts: bool = False,
+    parent_first_ordering: bool = True,
+) -> tuple[list[int], list[int]]:
+    """Return ``(locked_indices, active_placement_order)`` shared by env and BC.
+
+    Guarantees at least 1 active component whenever the board has >= 1 placeable
+    component: if locking connectors/displays/mounting holes would lock every
+    part on a tiny board, connectors are unlocked first (and then all parts if
+    still empty).
+    """
+    base_order = filter_placeable_order(design, filter_non_components=filter_non_components)
+    raw_positions = design.get("placement", {}).get("positions", [])
+    locked: list[int] = []
+    if lock_mechanical_parts and base_order:
+        candidates = [
+            i for i in base_order
+            if i < len(semantics.components)
+            and semantics.components[i].is_mechanical_locked
+            and i < len(raw_positions)
+            and raw_positions[i] is not None
+        ]
+        if len(candidates) >= len(base_order):
+            # Tiny board where every part is a connector/mounting hole: keep only
+            # pure mechanical/display locked, or unlock all if still empty.
+            candidates = [
+                i for i in candidates
+                if semantics.components[i].role in ("mechanical", "display")
+            ]
+        if len(candidates) >= len(base_order):
+            candidates = []
+        locked = candidates
+
+    locked_set = set(locked)
+    if parent_first_ordering:
+        # Identify giant unlocked macro modules (>15% of board area) so small
+        # locked-connector passives never fragment the board before they fit.
+        bounds = design.get("board", {}).get("bounds", {})
+        board_area = max(float(bounds.get("w", 0.0)) * float(bounds.get("h", 0.0)), 1.0)
+        comps = design.get("components", [])
+        priority_macros: set[int] = set()
+        for i in base_order:
+            if i in locked_set or i >= len(comps):
+                continue
+            bx0, by0, bx1, by1 = _get_component_local_aabb(comps[i], 0.0, 0.5)
+            if (bx1 - bx0) * (by1 - by0) > 0.15 * board_area:
+                priority_macros.add(i)
+        active = parent_first_placement_order(
+            base_order,
+            semantics,
+            locked_indices=locked_set,
+            priority_macros=priority_macros,
+        )
+    else:
+        active = [i for i in base_order if i not in locked_set]
+    return locked, active
 
 
 # ---------------------------------------------------------------------------
@@ -209,20 +341,21 @@ def _get_component_body_aabb(
     comp: dict,
     rot_deg: float,
     res: float,
-    mask_geometry: str = "pad_hull",
+    mask_geometry: str = "courtyard_fallback",
 ) -> tuple[float, float, float, float]:
     """Signed local AABB ``(min_x, min_y, max_x, max_y)`` in mm for the hard mask.
 
-    When ``mask_geometry == "pad_hull"`` (v3 default):
+    When ``mask_geometry in ("courtyard", "courtyard_fallback")``:
+      Delegates to :func:`_get_component_local_aabb` (rotated courtyard polygon,
+      falling back to pads ± 0.25 mm for footprints without a courtyard).
+
+    When ``mask_geometry == "pad_hull"``:
       1. Rotated pad centers expanded by isotropic inscribed radius (matches Rust
          ``pad_overlap_cost``).
       2. Courtyard polygon vertices rotated by ``rot_deg`` (for padless fixtures).
       3. Conservative fallback of ``[-res, +res]``.
-
-    When ``mask_geometry == "courtyard"`` (legacy v2):
-      Delegates to :func:`_get_component_local_aabb`.
     """
-    if mask_geometry == "courtyard":
+    if mask_geometry in ("courtyard", "courtyard_fallback"):
         return _get_component_local_aabb(comp, rot_deg, res)
 
     pads = comp.get("footprint", {}).get("pads", [])
@@ -296,7 +429,7 @@ def _get_component_half_extents(
     res: float,
     margin_cells: int,
     rot_deg: float = 0.0,
-    mask_geometry: str = "pad_hull",
+    mask_geometry: str = "courtyard_fallback",
 ) -> tuple[int, int]:
     """Derive half-width and half-height (in grid cells) for a component footprint.
 
@@ -319,26 +452,128 @@ def compute_action_mask(
     min_spacing_mm: float,
     n_rotations: int = 1,
     active_bottom_layer: bool | None = None,
-    mask_geometry: str = "pad_hull",
+    mask_geometry: str = "courtyard_fallback",
+    *,
+    semantics: DesignSemantics | None = None,
+    edge_clearance_mm: float = 0.0,
+    enforce_keepouts: bool = False,
+    enforce_edge_parts: bool = False,
+    edge_io_band_mm: float = 3.5,
+    hv_creepage_mm: float = 0.0,
 ) -> np.ndarray:
-    """Rotation- and layer-aware Minkowski-sum overlap + board-boundary mask (1 = legal).
+    """Rotation-, layer-, and domain-aware hard PCB action mask (1 = legal).
 
     Returns a flat float32 array of shape ``(n_rotations * H * W,)`` indexed as
     ``rot_idx * (H * W) + row * W + col``.
 
-    For each candidate rotation ``rot_deg`` of the active component ``A``:
-    1. **Board boundary guard:** masks cells whose centre would push ``A``'s
-       rotated body AABB past any board edge (clamped on tiny fixtures so at
-       least one cell along each axis remains legal).
-    2. **Same-side Minkowski-sum overlap guard:** for each already-placed
-       component ``B`` on the *same* board side (``bottom_layer`` matches),
-       masks every cell centre ``(x_c, y_r)`` where ``A``'s rotated body AABB
-       placed at ``(x_c, y_r)`` would overlap ``B``'s rotated world body AABB
-       (expanded once by ``margin_mm``). Opposite-side placements (e.g. bottom
-       decoupling caps beneath top ICs) are legally permitted.
+    When ``mask_geometry == "courtyard_fallback"`` (v4/v5 default), uses a
+    strict guaranteed-feasible fallback hierarchy:
+      1. Full v5 hard mask: ``courtyard * pad_hull`` + edge clearance +
+         board/antenna keep-outs + RF outward facing + edge-part band +
+         HV–LV creepage / netclass clearance.
+      2. Relax soft-edge/creepage/edge-clearance while keeping keep-outs +
+         ``courtyard * pad_hull``.
+      3. Relax keep-outs to ``courtyard * pad_hull``.
+      4. Physical copper non-overlap (``pad_hull``) so episodes never deadlock
+         and never overlap copper pads.
 
-    Pure function of the design dict so the env and BC pretraining share it.
+    Pure function of the design dict (+ optional precomputed ``semantics``) so
+    ``PcbPlacementEnv`` and ``BCDataset`` share the exact same mask.
     """
+    has_v5_rules = (
+        edge_clearance_mm > 0.0
+        or enforce_keepouts
+        or enforce_edge_parts
+        or hv_creepage_mm > 0.0
+    )
+
+    if mask_geometry == "courtyard_fallback":
+        # Base physical copper pad mask (Tier 4 fallback guarantees 0 pad overlap).
+        pad_mask_base = compute_action_mask(
+            design,
+            active_comp_idx,
+            H,
+            W,
+            res,
+            min_spacing_mm,
+            n_rotations=n_rotations,
+            active_bottom_layer=active_bottom_layer,
+            mask_geometry="pad_hull",
+        )
+        if has_v5_rules:
+            # Tier 1: Full v5 hard rules intersected with pad_hull.
+            crtyd_v5 = compute_action_mask(
+                design,
+                active_comp_idx,
+                H,
+                W,
+                res,
+                min_spacing_mm,
+                n_rotations=n_rotations,
+                active_bottom_layer=active_bottom_layer,
+                mask_geometry="courtyard",
+                semantics=semantics,
+                edge_clearance_mm=edge_clearance_mm,
+                enforce_keepouts=enforce_keepouts,
+                enforce_edge_parts=enforce_edge_parts,
+                edge_io_band_mm=edge_io_band_mm,
+                hv_creepage_mm=hv_creepage_mm,
+            )
+            tier1 = crtyd_v5 * pad_mask_base
+            if float(tier1.sum()) > 0.0:
+                return tier1
+            # Tier 2: Keep board/antenna keep-outs + courtyard*pad, relax edge/creepage.
+            if enforce_keepouts and (edge_clearance_mm > 0.0 or enforce_edge_parts or hv_creepage_mm > 0.0):
+                crtyd_ko = compute_action_mask(
+                    design,
+                    active_comp_idx,
+                    H,
+                    W,
+                    res,
+                    min_spacing_mm,
+                    n_rotations=n_rotations,
+                    active_bottom_layer=active_bottom_layer,
+                    mask_geometry="courtyard",
+                    semantics=semantics,
+                    enforce_keepouts=True,
+                )
+                tier2 = crtyd_ko * pad_mask_base
+                if float(tier2.sum()) > 0.0:
+                    return tier2
+        # Tier 3: Courtyard intersected with pad_hull.
+        crtyd_mask = compute_action_mask(
+            design,
+            active_comp_idx,
+            H,
+            W,
+            res,
+            min_spacing_mm,
+            n_rotations=n_rotations,
+            active_bottom_layer=active_bottom_layer,
+            mask_geometry="courtyard",
+        )
+        tier3 = crtyd_mask * pad_mask_base
+        if float(tier3.sum()) > 0.0:
+            return tier3
+        # Tier 4: Pad-hull (with keep-outs if feasible).
+        if enforce_keepouts:
+            pad_ko = compute_action_mask(
+                design,
+                active_comp_idx,
+                H,
+                W,
+                res,
+                min_spacing_mm,
+                n_rotations=n_rotations,
+                active_bottom_layer=active_bottom_layer,
+                mask_geometry="pad_hull",
+                semantics=semantics,
+                enforce_keepouts=True,
+            )
+            if float(pad_ko.sum()) > 0.0:
+                return pad_ko
+        return pad_mask_base
+
     n_rot = max(1, int(n_rotations))
     angles = rotation_angles(n_rot)
     mask_3d = np.ones((n_rot, H, W), dtype=np.float32)
@@ -361,17 +596,35 @@ def compute_action_mask(
     else:
         active_bot = bool(active_bottom_layer)
 
+    sem_a = (
+        semantics.components[active_comp_idx]
+        if (semantics is not None and active_comp_idx < len(semantics.components))
+        else None
+    )
+
     active_aabbs = [
         _get_component_body_aabb(active_comp, deg, res, mask_geometry=mask_geometry)
         for deg in angles
     ]
 
-    # Guard 1: active component's own rotated body vs. board boundary.
+    # Guard 1: active component's own rotated body vs. board boundary (+ edge clearance).
+    apply_edge_clr = (
+        edge_clearance_mm > 0.0
+        and (
+            sem_a is None
+            or (
+                not sem_a.is_edge_part
+                and sem_a.role not in ("mechanical", "connector", "rf_module", "display")
+            )
+        )
+    )
+    edge_inset_mm = max(margin_mm, float(edge_clearance_mm)) if apply_edge_clr else margin_mm
+
     for r_idx, (a_min_x, a_min_y, a_max_x, a_max_y) in enumerate(active_aabbs):
-        c_left = max(0, int(math.ceil((-a_min_x + margin_mm - eps) / res - 0.5)))
-        c_right_excl = min(W, int(math.floor((bw - a_max_x - margin_mm + eps) / res - 0.5)) + 1)
-        r_top = max(0, int(math.ceil((-a_min_y + margin_mm - eps) / res - 0.5)))
-        r_bot_excl = min(H, int(math.floor((bh - a_max_y - margin_mm + eps) / res - 0.5)) + 1)
+        c_left = max(0, int(math.ceil((-a_min_x + edge_inset_mm - eps) / res - 0.5)))
+        c_right_excl = min(W, int(math.floor((bw - a_max_x - edge_inset_mm + eps) / res - 0.5)) + 1)
+        r_top = max(0, int(math.ceil((-a_min_y + edge_inset_mm - eps) / res - 0.5)))
+        r_bot_excl = min(H, int(math.floor((bh - a_max_y - edge_inset_mm + eps) / res - 0.5)) + 1)
 
         # On diminutive boards / test fixtures, clamp so the active component
         # is never 100% locked out purely by board-edge exclusion.
@@ -391,7 +644,8 @@ def compute_action_mask(
         if c_right_excl < W:
             mask_3d[r_idx, :, c_right_excl:] = 0.0
 
-    # Guard 2: same-side Minkowski sum against every already-placed component.
+    # Guard 2: same-side Minkowski sum against every already-placed component
+    # (+ HV-LV creepage & elevated netclass clearance when enabled).
     for i, p in enumerate(positions):
         if p is None or i == active_comp_idx:
             continue
@@ -408,15 +662,24 @@ def compute_action_mask(
         world_by0 = py + b_min_y
         world_by1 = py + b_max_y
 
+        pair_margin = margin_mm
+        if hv_creepage_mm > 0.0 and semantics is not None and sem_a is not None and i < len(semantics.components):
+            sem_b = semantics.components[i]
+            if sem_a.has_high_voltage != sem_b.has_high_voltage:
+                pair_margin = max(pair_margin, float(hv_creepage_mm))
+            nc_clr = min(3.0, max(sem_a.max_netclass_clearance_mm, sem_b.max_netclass_clearance_mm))
+            if nc_clr > max(min_spacing_mm, 0.25):
+                pair_margin = max(pair_margin, nc_clr)
+
         # Exact centre cell of placed same-side component (always blocked).
         cx = int((px - bx) / res)
         cy = int((py - by) / res)
 
         for r_idx, (a_min_x, a_min_y, a_max_x, a_max_y) in enumerate(active_aabbs):
-            x_lo = world_bx0 - a_max_x - margin_mm
-            x_hi = world_bx1 - a_min_x + margin_mm
-            y_lo = world_by0 - a_max_y - margin_mm
-            y_hi = world_by1 - a_min_y + margin_mm
+            x_lo = world_bx0 - a_max_x - pair_margin
+            x_hi = world_bx1 - a_min_x + pair_margin
+            y_lo = world_by0 - a_max_y - pair_margin
+            y_hi = world_by1 - a_min_y + pair_margin
 
             c_min = max(0, int(math.floor((x_lo - bx + eps) / res - 0.5)) + 1)
             c_max = min(W, int(math.ceil((x_hi - bx - eps) / res - 0.5)))
@@ -427,6 +690,101 @@ def compute_action_mask(
                 mask_3d[r_idx, r_min:r_max, c_min:c_max] = 0.0
             if 0 <= cy < H and 0 <= cx < W:
                 mask_3d[r_idx, cy, cx] = 0.0
+
+    # Guard 3: Board placement keep-outs + RF module antenna keep-out & facing.
+    if enforce_keepouts:
+        ko_boxes = placement_keepout_boxes(design, semantics, include_rf_antenna_keepouts=True)
+        for (kx0, ky0, kx1, ky1), sides, owner in ko_boxes:
+            if owner == active_comp_idx:
+                continue
+            if owner is None and sem_a is not None and sem_a.role == "rf_module":
+                # RF module's own antenna is intended to extend over board antenna keepouts.
+                continue
+            if active_bot not in sides:
+                continue
+            for r_idx, (a_min_x, a_min_y, a_max_x, a_max_y) in enumerate(active_aabbs):
+                x_lo = kx0 - a_max_x
+                x_hi = kx1 - a_min_x
+                y_lo = ky0 - a_max_y
+                y_hi = ky1 - a_min_y
+                c_min = max(0, int(math.floor((x_lo - bx + eps) / res - 0.5)) + 1)
+                c_max = min(W, int(math.ceil((x_hi - bx - eps) / res - 0.5)))
+                r_min = max(0, int(math.floor((y_lo - by + eps) / res - 0.5)) + 1)
+                r_max = min(H, int(math.ceil((y_hi - by - eps) / res - 0.5)))
+                if r_min < r_max and c_min < c_max:
+                    mask_3d[r_idx, r_min:r_max, c_min:c_max] = 0.0
+
+        # If placing an RF module with a derived antenna overhang:
+        # (a) force the antenna normal to face the board edge it sits near, and
+        # (b) forbid placing it so its front clearance zone covers any already-placed part.
+        if sem_a is not None and sem_a.antenna_keepout is not None:
+            spec = sem_a.antenna_keepout
+            lx0, ly0, lx1, ly1 = spec.local_box
+            onx, ony = spec.outward_normal
+            fc = spec.front_clearance_mm
+            ex0 = lx0 + min(0.0, onx * fc)
+            ex1 = lx1 + max(0.0, onx * fc)
+            ey0 = ly0 + min(0.0, ony * fc)
+            ey1 = ly1 + max(0.0, ony * fc)
+            ant_corners = [(ex0, ey0), (ex1, ey0), (ex1, ey1), (ex0, ey1)]
+            rf_edge_tol = max(edge_io_band_mm + 6.0, 10.0)
+
+            for r_idx, deg in enumerate(angles):
+                a_min_x, a_min_y, a_max_x, a_max_y = active_aabbs[r_idx]
+                nx, ny = _rotate_xy(onx, ony, deg)
+                # (a) Antenna outward normal must face the adjacent board edge.
+                if abs(nx) >= abs(ny):
+                    if nx > 0.0:
+                        c_req = max(0, int(math.ceil((bw - rf_edge_tol - a_max_x) / res - 0.5)))
+                        if c_req > 0:
+                            mask_3d[r_idx, :, :min(W, c_req)] = 0.0
+                    else:
+                        c_req = min(W, int(math.floor((rf_edge_tol - a_min_x) / res - 0.5)) + 1)
+                        if c_req < W:
+                            mask_3d[r_idx, :, max(0, c_req):] = 0.0
+                else:
+                    if ny > 0.0:
+                        r_req = max(0, int(math.ceil((bh - rf_edge_tol - a_max_y) / res - 0.5)))
+                        if r_req > 0:
+                            mask_3d[r_idx, :min(H, r_req), :] = 0.0
+                    else:
+                        r_req = min(H, int(math.floor((rf_edge_tol - a_min_y) / res - 0.5)) + 1)
+                        if r_req < H:
+                            mask_3d[r_idx, max(0, r_req):, :] = 0.0
+
+                # (b) Nothing already placed on either side may sit in front of the antenna.
+                r_corners = [_rotate_xy(cx_, cy_, deg) for cx_, cy_ in ant_corners]
+                k_min_x = min(pt[0] for pt in r_corners)
+                k_max_x = max(pt[0] for pt in r_corners)
+                k_min_y = min(pt[1] for pt in r_corners)
+                k_max_y = max(pt[1] for pt in r_corners)
+                for i, p in enumerate(positions):
+                    if p is None or i == active_comp_idx:
+                        continue
+                    px, py = float(p["position"][0]), float(p["position"][1])
+                    p_rot = float(p.get("rotation_deg", 0.0))
+                    b0, b1, b2, b3 = _get_component_local_aabb(components[i], p_rot, res)
+                    x_lo = (px + b0) - k_max_x
+                    x_hi = (px + b2) - k_min_x
+                    y_lo = (py + b1) - k_max_y
+                    y_hi = (py + b3) - k_min_y
+                    c_min = max(0, int(math.floor((x_lo - bx + eps) / res - 0.5)) + 1)
+                    c_max = min(W, int(math.ceil((x_hi - bx - eps) / res - 0.5)))
+                    r_min = max(0, int(math.floor((y_lo - by + eps) / res - 0.5)) + 1)
+                    r_max = min(H, int(math.ceil((y_hi - by - eps) / res - 0.5)))
+                    if r_min < r_max and c_min < c_max:
+                        mask_3d[r_idx, r_min:r_max, c_min:c_max] = 0.0
+
+    # Guard 4: Restrict unlocked edge-mounted parts (USB/RJ45/buttons/LEDs) to perimeter band.
+    if enforce_edge_parts and sem_a is not None and sem_a.is_edge_part and sem_a.antenna_keepout is None:
+        band = max(float(edge_io_band_mm), res)
+        for r_idx, (a_min_x, a_min_y, a_max_x, a_max_y) in enumerate(active_aabbs):
+            c_left_excl = min(W, max(0, int(math.floor((band - a_min_x) / res - 0.5)) + 1))
+            c_right_start = max(0, min(W, int(math.ceil((bw - band - a_max_x) / res - 0.5))))
+            r_top_excl = min(H, max(0, int(math.floor((band - a_min_y) / res - 0.5)) + 1))
+            r_bot_start = max(0, min(H, int(math.ceil((bh - band - a_max_y) / res - 0.5))))
+            if r_top_excl < r_bot_start and c_left_excl < c_right_start:
+                mask_3d[r_idx, r_top_excl:r_bot_start, c_left_excl:c_right_start] = 0.0
 
     return mask_3d.ravel()
 
@@ -504,28 +862,55 @@ class PcbPlacementEnv(gym.Env):
         ]
 
         # Placeable order (optionally excluding 0-pad logos & Vias:* stitching vias).
-        self._placement_order: list[int] = filter_placeable_order(
+        base_placeable = filter_placeable_order(
             initial, filter_non_components=self.cfg.filter_non_components
         )
-        self.n_placeable: int = len(self._placement_order)
 
         # Strip excluded non-component pad refs from nets so complete-net hpwl()
         # never drops a real net (e.g. GND on ATMEGA328) due to a filtered Gnd-Via,
         # and so sum_t hpwl_partial_delta telescopes identically to final hpwl().
-        placeable_set = set(self._placement_order)
-        if len(placeable_set) < n_comps_total:
+        all_valid_set = set(base_placeable)
+        if len(all_valid_set) < n_comps_total:
             for net in initial.get("nets", []):
                 net["pads"] = [
                     pr for pr in net.get("pads", [])
-                    if isinstance(pr, (list, tuple)) and len(pr) >= 2 and int(pr[0]) in placeable_set
+                    if isinstance(pr, (list, tuple)) and len(pr) >= 2 and int(pr[0]) in all_valid_set
                 ]
             self._initial_json = json.dumps(initial)
 
-        # Expert baselines computed over the exact set of placeable components so
-        # expert vs policy comparisons are strictly apples-to-apples.
+        # Annotate semantic roles, functional domains, pins, keepouts & parent-child links.
+        self._semantics: DesignSemantics = annotate_design_semantics(initial)
+        self._rule_cfg = RuleConfig(
+            edge_clearance_mm=max(float(self.cfg.edge_clearance_mm), 0.5),
+            edge_io_margin_mm=float(self.cfg.edge_io_band_mm),
+            hv_creepage_mm=float(self.cfg.hv_creepage_mm),
+            decap_radius_mm=float(self.cfg.decap_radius_mm),
+            bulk_cap_radius_mm=float(self.cfg.bulk_cap_radius_mm),
+            protection_radius_mm=float(self.cfg.protection_radius_mm),
+            crystal_radius_mm=float(self.cfg.crystal_radius_mm),
+        )
+
+        # Resolve enclosure-locked indices and parent-first placement schedule.
+        self._locked_indices, self._placement_order = resolve_placement_schedule(
+            initial,
+            self._semantics,
+            filter_non_components=self.cfg.filter_non_components,
+            lock_mechanical_parts=self.cfg.lock_mechanical_parts,
+            parent_first_ordering=self.cfg.parent_first_ordering,
+        )
+        self.n_locked: int = len(self._locked_indices)
+        self.n_placeable: int = len(self._placement_order)
+        self._locked_positions: dict[int, dict] = {
+            i: copy.deepcopy(raw_positions[i])
+            for i in self._locked_indices
+            if i < len(raw_positions) and isinstance(raw_positions[i], dict)
+        }
+
+        # Expert baselines computed over ALL real components (locked + placeable) so
+        # expert vs policy comparisons remain strictly full-board apples-to-apples.
         expert_design = json.loads(self._initial_json)
         expert_design["placement"]["positions"] = [
-            pos if (i in placeable_set) else None
+            pos if (i in all_valid_set) else None
             for i, pos in enumerate(expert_design["placement"]["positions"])
         ]
         self._expert_json = json.dumps(expert_design)
@@ -540,11 +925,6 @@ class PcbPlacementEnv(gym.Env):
             pcb_parser.clearance_cost(self._expert_json, self.cfg.min_spacing_mm)
         )
         self.expert_clearance_frac = self.expert_clearance_mm2 / max(self.board_area, 1.0)
-        self.expert_step_hpwl_mm = (
-            self.expert_hpwl_mm / max(self.n_placeable, 1)
-            if self.expert_hpwl_mm > 1e-6
-            else max(self.board_diag, 1.0)
-        )
 
         n_actions = self.n_rotations * self.H * self.W
         self.action_space = gym.spaces.Discrete(n_actions)
@@ -586,6 +966,48 @@ class PcbPlacementEnv(gym.Env):
             for deg in rotation_angles(self.n_rotations):
                 # Match Rust courtyard_aabb fallback (courtyard -> pads±0.25 -> ±0.5)
                 self._crtyd_aabb_cache[(ci, deg)] = _get_component_local_aabb(comp, deg, 0.5)
+            # Also cache exact locked expert rotation if different from discrete angles
+            if ci in self._locked_positions:
+                ldeg = float(self._locked_positions[ci].get("rotation_deg", 0.0))
+                self._crtyd_aabb_cache[(ci, ldeg)] = _get_component_local_aabb(comp, ldeg, 0.5)
+
+        # Compute exact initial partial-HPWL contributed by pre-placed locked parts
+        # so telescoping `locked_base_hpwl_mm + sum_t raw_hpwl_delta == final_hpwl_mm`
+        # holds identically and `expert_step_hpwl_mm` normalizes expert mean to 1.0.
+        self.locked_base_hpwl_mm: float = 0.0
+        if self._locked_positions:
+            inf = float("inf")
+            init_nb = [[inf, -inf, inf, -inf, 0.0] for _ in range(self._n_nets)]
+            for ci, lp_dict in self._locked_positions.items():
+                lpx, lpy = float(lp_dict["position"][0]), float(lp_dict["position"][1])
+                lrot = float(lp_dict.get("rotation_deg", 0.0))
+                for net_idx, lx, ly in self._comp_net_pads[ci]:
+                    nb = init_nb[net_idx]
+                    rx, ry = _rotate_xy(lx, ly, lrot)
+                    wx, wy = lpx + rx, lpy + ry
+                    if wx < nb[0]:
+                        nb[0] = wx
+                    if wx > nb[1]:
+                        nb[1] = wx
+                    if wy < nb[2]:
+                        nb[2] = wy
+                    if wy > nb[3]:
+                        nb[3] = wy
+                    nb[4] += 1.0
+            self.locked_base_hpwl_mm = sum(
+                (nb[1] - nb[0]) + (nb[3] - nb[2]) for nb in init_nb if nb[4] >= 2.0
+            )
+
+        remaining_expert_hpwl = max(self.expert_hpwl_mm - self.locked_base_hpwl_mm, 0.0)
+        self.expert_step_hpwl_mm = (
+            remaining_expert_hpwl / max(self.n_placeable, 1)
+            if remaining_expert_hpwl > 1e-6
+            else (
+                self.expert_hpwl_mm / max(self.n_placeable, 1)
+                if self.expert_hpwl_mm > 1e-6
+                else max(self.board_diag, 1.0)
+            )
+        )
 
         self.state: _EnvState | None = None
 
@@ -595,14 +1017,61 @@ class PcbPlacementEnv(gym.Env):
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         super().reset(seed=seed)
-        # Reload fresh JSON and clear expert positions so each episode starts
-        # with an unplaced board (no expert-position leakage into masks/costs/encoder).
+        # Reload fresh JSON, clear unlocked positions, and pre-place any
+        # enclosure-locked mechanical parts (mounting holes, displays, connectors).
         design = json.loads(self._initial_json)
         n_comps = len(design.get("components", []))
         design["placement"]["positions"] = [None] * n_comps
         placement_order = list(self._placement_order)
         design["placement"]["placement_order"] = placement_order
         inf = float("inf")
+        net_bbox = [[inf, -inf, inf, -inf, 0.0] for _ in range(self._n_nets)]
+        placed_crtyd_boxes: list[tuple[float, float, float, float, bool]] = []
+        running_clearance_mm2 = 0.0
+        placed_xs: list[float] = []
+        placed_ys: list[float] = []
+        half = self.cfg.min_spacing_mm * 0.5
+
+        for ci in self._locked_indices:
+            lp_dict = self._locked_positions.get(ci)
+            if lp_dict is None:
+                continue
+            design["placement"]["positions"][ci] = copy.deepcopy(lp_dict)
+            px, py = float(lp_dict["position"][0]), float(lp_dict["position"][1])
+            rot = float(lp_dict.get("rotation_deg", 0.0))
+            bot = bool(lp_dict.get("bottom_layer", False))
+            for net_idx, lx, ly in self._comp_net_pads[ci]:
+                nb = net_bbox[net_idx]
+                rx, ry = _rotate_xy(lx, ly, rot)
+                wx, wy = px + rx, py + ry
+                if wx < nb[0]:
+                    nb[0] = wx
+                if wx > nb[1]:
+                    nb[1] = wx
+                if wy < nb[2]:
+                    nb[2] = wy
+                if wy > nb[3]:
+                    nb[3] = wy
+                nb[4] += 1.0
+            local_box = self._crtyd_aabb_cache.get((ci, rot))
+            if local_box is None:
+                local_box = _get_component_local_aabb(design["components"][ci], rot, 0.5)
+            ax0 = px + local_box[0] - half
+            ay0 = py + local_box[1] - half
+            ax1 = px + local_box[2] + half
+            ay1 = py + local_box[3] + half
+            for bx0, by0, bx1, by1, b_bot in placed_crtyd_boxes:
+                if b_bot != bot:
+                    continue
+                dx = (ax1 if ax1 < bx1 else bx1) - (ax0 if ax0 > bx0 else bx0)
+                if dx > 0.0:
+                    dy = (ay1 if ay1 < by1 else by1) - (ay0 if ay0 > by0 else by0)
+                    if dy > 0.0:
+                        running_clearance_mm2 += dx * dy
+            placed_crtyd_boxes.append((ax0, ay0, ax1, ay1, bot))
+            placed_xs.append(px)
+            placed_ys.append(py)
+
         self.state = _EnvState(
             design_json="",
             design=design,
@@ -611,11 +1080,11 @@ class PcbPlacementEnv(gym.Env):
             placement_order=placement_order,
             step_idx=0,
             placed_count=0,
-            net_bbox=[[inf, -inf, inf, -inf, 0.0] for _ in range(self._n_nets)],
-            placed_crtyd_boxes=[],
-            running_clearance_mm2=0.0,
-            placed_xs=[],
-            placed_ys=[],
+            net_bbox=net_bbox,
+            placed_crtyd_boxes=placed_crtyd_boxes,
+            running_clearance_mm2=running_clearance_mm2,
+            placed_xs=placed_xs,
+            placed_ys=placed_ys,
         )
         return self._build_obs(), {}
 
@@ -689,6 +1158,7 @@ class PcbPlacementEnv(gym.Env):
         reward = (
             -costs.get("c_hpwl", 0.0)
             - self.cfg.spread_shaping_weight * costs.get("c_spread", 0.0)
+            - self.cfg.tier2_shaping_weight * costs.get("r_tier2", 0.0)
         )
 
         terminated = st.placed_count == len(st.placement_order)
@@ -712,7 +1182,11 @@ class PcbPlacementEnv(gym.Env):
     def current_placed_indices(self) -> list[int]:
         if self.state is None:
             raise RuntimeError("current_placed_indices() called before reset()")
-        return list(self.state.placement_order[: self.state.step_idx])
+        locked = getattr(self, "_locked_indices", [])
+        return list(locked) + list(self.state.placement_order[: self.state.step_idx])
+
+    def current_semantics(self) -> DesignSemantics | None:
+        return getattr(self, "_semantics", None)
 
     # ------------------------------------------------------------------
     # Internals
@@ -901,7 +1375,35 @@ class PcbPlacementEnv(gym.Env):
         else:
             c_clearance = c_clearance_raw
 
-        return {
+        sem = getattr(self, "_semantics", None)
+        rule_cfg = getattr(self, "_rule_cfg", None)
+        if sem is not None and active_comp_idx is not None:
+            dom_costs = step_domain_costs(st.design, active_comp_idx, sem, cfg=rule_cfg)
+        else:
+            dom_costs = {
+                "c_decap": 0.0,
+                "c_decap_active": 0.0,
+                "c_bulk_cap": 0.0,
+                "c_bulk_cap_active": 0.0,
+                "c_protection": 0.0,
+                "c_protection_active": 0.0,
+                "c_domain_sep": 0.0,
+                "c_domain_sep_active": 0.0,
+                "c_crystal": 0.0,
+                "c_crystal_active": 0.0,
+                "c_edge_io": 0.0,
+                "c_edge_io_active": 0.0,
+                "c_thermal": 0.0,
+                "c_thermal_active": 0.0,
+            }
+
+        r_tier2 = (
+            float(getattr(self.cfg, "tier2_w_crystal", 1.0)) * dom_costs["c_crystal"]
+            + float(getattr(self.cfg, "tier2_w_bulk_cap", 0.5)) * dom_costs["c_bulk_cap"]
+            + float(getattr(self.cfg, "tier2_w_thermal", 0.0)) * dom_costs["c_thermal"]
+        )
+
+        out_costs = {
             # Dimensionless: same-side courtyard violation fraction (excess above 1.1x expert).
             "c_clearance": c_clearance,
             "c_clearance_raw": c_clearance_raw,
@@ -912,12 +1414,14 @@ class PcbPlacementEnv(gym.Env):
             "b_partition": 1.15 * self.cfg.expert_cut_cost,
             # Centroid clustering penalty: 0 = spread, 1 = all at one point.
             "c_spread": c_spread,
-            # v1: Tier 2 sub-scores not exposed yet via PyO3 — use 0.
-            "r_tier2": 0.0,
+            # Tier 2 secondary electrical/DFM shaping (crystal, bulk cap, thermal).
+            "r_tier2": r_tier2,
         }
+        out_costs.update(dom_costs)
+        return out_costs
 
     def _compute_mask(self, active_ref_des: str) -> np.ndarray:
-        """Rotation- and layer-aware overlap mask over the placement grid.
+        """Rotation-, layer-, and domain-aware hard mask over the placement grid.
 
         Thin wrapper around :func:`compute_action_mask` (shared with BC
         pretraining so expert supervision uses the exact same action space).
@@ -936,7 +1440,12 @@ class PcbPlacementEnv(gym.Env):
             if (comp_bottom is not None and active_comp_idx < len(comp_bottom))
             else False
         )
-        mask_geom = getattr(self.cfg, "mask_geometry", "pad_hull")
+        mask_geom = getattr(self.cfg, "mask_geometry", "courtyard_fallback")
+        hv_cr = (
+            float(getattr(self.cfg, "hv_creepage_mm", 2.0))
+            if bool(getattr(self.cfg, "enforce_hv_creepage", False))
+            else 0.0
+        )
         return compute_action_mask(
             self.state.design,
             active_comp_idx,
@@ -947,6 +1456,12 @@ class PcbPlacementEnv(gym.Env):
             n_rotations=n_rot,
             active_bottom_layer=active_bot,
             mask_geometry=mask_geom,
+            semantics=getattr(self, "_semantics", None),
+            edge_clearance_mm=float(getattr(self.cfg, "edge_clearance_mm", 0.0)),
+            enforce_keepouts=bool(getattr(self.cfg, "enforce_keepouts", True)),
+            enforce_edge_parts=bool(getattr(self.cfg, "enforce_edge_parts", False)),
+            edge_io_band_mm=float(getattr(self.cfg, "edge_io_band_mm", 3.5)),
+            hv_creepage_mm=hv_cr,
         )
 
     def _build_obs(self, action_mask: np.ndarray | None = None) -> dict[str, np.ndarray]:

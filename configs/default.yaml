@@ -1,4 +1,4 @@
-# SCPT-RL v3 default training configuration
+# SCPT-RL v5 domain-aware default training configuration
 # Override with --config to point at a custom file.
 
 # ── Reproducibility & Compute ─────────────────────────────────────────────
@@ -26,7 +26,7 @@ env:
   max_grid_cells: 12000       # adaptive grid cap so large boards stay within ~48k actions
   min_spacing_mm: 0.2         # DRC clearance threshold for soft courtyard spacing cost
   n_rotations: 4              # discrete orientations {0, 90, 180, 270} deg
-  mask_geometry: pad_hull     # hard mask enforces physical same-side pad-hull non-overlap
+  mask_geometry: courtyard_fallback # hard courtyard+pad non-overlap; pad_hull fallback only if 0 cells remain
   filter_non_components: true # exclude 0-pad graphic logos & Vias:* stitching-via footprints
   normalize_hpwl_by_expert: true      # per-step telescoping ΔHPWL / (expert_hpwl / N) -> expert = 1.0
   clearance_excess_over_expert: true  # soft courtyard c_clearance above 1.1x expert courtyard density
@@ -35,11 +35,21 @@ env:
   # Weight of the centroid-spread shaping term in the per-step reward.
   # c_spread ∈ [0,1]: 0 = well spread, 1 = everything at one point.
   spread_shaping_weight: 0.1
+  # v5 domain-aware hard rules, enclosure locking & parent-first ordering
+  lock_mechanical_parts: true       # lock mounting holes, fiducials, displays & edge connectors at expert pose
+  parent_first_ordering: true       # place ESD/fuses after connectors, decaps/crystals/bulk caps after IC/reg
+  edge_clearance_mm: 0.5            # hard board-edge inset for non-edge, non-mechanical components
+  enforce_keepouts: true            # board placement keepouts + derived RF antenna keepouts & outward facing
+  enforce_edge_parts: true          # keep unlocked edge I/O (USB/buttons/LEDs) within perimeter band
+  edge_io_band_mm: 3.5              # perimeter band width (mm) for unlocked edge parts
+  enforce_hv_creepage: true         # per-pair HV-LV creepage & elevated netclass clearance
+  hv_creepage_mm: 2.0               # HV-LV creepage distance (mm)
+  tier2_shaping_weight: 0.15        # gentle Tier-2 shaping for crystal & bulk-cap proximity
 
 # ── Model ─────────────────────────────────────────────────────────────────
 model:
   d: 256                      # hidden dimension (encoder + policy + value heads)
-  pair_dim: 14                # live-pair feature dimension per placed component
+  pair_dim: 20                # 14 geometric/netlist + 6 semantic relationship pair features
   n_heads: 8                  # number of cross-attention heads
   n_layers: 4                 # number of cross-attention layers
   gnn_layers: 2               # heterogeneous Component <-> Pad <-> Net MP layers
@@ -78,6 +88,7 @@ bc:
 eval:
   # Disjoint held-out boards (5 small + 2 large) used for periodic fp32 greedy eval
   # and saving checkpoints/best.pt. ciaa_acc remains completely untouched for final test.
+  max_excess_overlap_frac: 0.002 # hard gate: compliant layouts strictly beat excess-overlap checkpoints
   board_paths:
     - dataset/base_raw/tc_logger_max232.kicad_pcb
     - dataset/base_raw/tc_logger_max31856.kicad_pcb
@@ -96,41 +107,52 @@ ppo:
   board_sampling: proportional # smooth weighted scheduling proportional to N^power
   board_sampling_power: 0.75  # ~55% ATMEGA, ~26% Blixten, ~18% small boards
 
-  # PPO core (conservative step size targeting clip_frac 0.05–0.15)
+  # PPO core (targeting clip_frac 0.05–0.15, guarded by target_kl)
   clip_eps: 0.2               # PPO clipping epsilon
   gamma: 0.99                 # discount factor
   gae_lambda: 0.95            # GAE lambda
-  lr: 2.0e-5                  # conservative policy/encoder LR (down from 5e-5)
+  lr: 6.0e-5                  # policy/encoder LR (up from 2e-5; guarded by target_kl=0.015)
   critic_lr: 3.0e-4           # reward critic LR
   constraint_critic_lr: 1.0e-4 # constraint critic LR
   critic_warmup_iters: 12     # critic-only warmup iterations before policy updates
-  kl_coef: 0.05               # KL(pi || pi_BC) anchor weight
-  epochs: 2                   # PPO epochs per outer iteration (down from 4)
+  kl_coef: 0.02               # KL(pi || pi_BC) anchor weight (not inflated by λ)
+  normalize_loss_by_lambda: false # keep true 1 : λ weighting without shrinking reward gradients
+  epochs: 3                   # PPO epochs per outer iteration (early-stopped by target_kl)
   minibatch_size: 64          # mini-batch size within each PPO epoch
   target_kl: 0.015            # early-stop PPO epochs when approx_kl > 1.5 * target_kl
 
   # Augmented Lagrangian
   sigma: 1.0                  # AL quadratic penalty coefficient
 
-  # Constraints — extend this list to add new constraint heads.
+  # Constraints — HPWL is minimized by the primary reward (-c_hpwl), while
+  # physical & PCB engineering rules live here with expert-p90-calibrated budgets.
+  # Dual updates for sparse rules (c_decap, c_protection, c_domain_sep) are gated
+  # on per-board applicability so non-applicable boards never decay λ.
   constraint_names:
-    - c_hpwl
     - c_clearance
-    # - c_partition             # deferred until pcb_parser exposes partition-cut
+    - c_decap
+    - c_protection
+    - c_domain_sep
 
-  # Scale-invariant budgets matching v3 j_c units:
-  # - c_hpwl: telescoping ΔHPWL / (expert_hpwl / N) -> expert = 1.0 on every board size
-  # - c_clearance: excess same-side courtyard violation area / board_area above 1.1x expert
+  # Expert p90 scale-invariant budgets (measured on 76-board scorecard):
+  # - c_clearance: excess same-side 0.2mm courtyard spacing area / board_area above 1.1x expert
+  # - c_decap: excess decap->IC-power-pin distance beyond 3mm / board_diag (expert p90 = 0.091)
+  # - c_protection: excess ESD/fuse->connector distance + ordering viol (expert p90 = 0.294)
+  # - c_domain_sep: analog vs noisy power/RF hull overlap + inside-hull intrusion (expert ~p85-p90)
   constraint_budgets:
-    c_hpwl: 1.0
-    c_clearance: 0.002
+    c_clearance: 0.001
+    c_decap: 0.09
+    c_protection: 0.29
+    c_domain_sep: 0.35
 
-  # Dual ascent (per-constraint step size calibrated to phi scale)
+  # Dual ascent
   dual_alpha:
-    c_hpwl: 0.05
     c_clearance: 1.0
+    c_decap: 0.5
+    c_protection: 0.5
+    c_domain_sep: 0.5
   dual_ema_decay: 0.9         # EMA smoothing for φ_c before dual update
-  dual_max_lambda: 5.0        # cap λ so constraint penalties cannot crush reward gradients
+  dual_max_lambda: 15.0       # generous cap without normalizing away reward updates
 
   # Checkpointing, held-out eval + logging
   eval_interval: 50           # run held-out fp32 greedy eval & update best.pt every N iters

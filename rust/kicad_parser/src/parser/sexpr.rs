@@ -16,6 +16,21 @@ impl SexprAtom {
         }
     }
 
+    /// Return the atom's textual representation, including unquoted numeric tokens
+    /// (e.g. KiCad 4/5 `(pad 1 smd ...)` or `(fp_text value 100 ...)`).
+    pub fn to_token_string(&self) -> String {
+        match self {
+            SexprAtom::Symbol(s) | SexprAtom::String(s) => s.clone(),
+            SexprAtom::Number(n) => {
+                if n.is_finite() && n.fract() == 0.0 && n.abs() < (i64::MAX as f64) {
+                    format!("{}", *n as i64)
+                } else {
+                    n.to_string()
+                }
+            }
+        }
+    }
+
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             SexprAtom::Number(n) => Some(*n),
@@ -77,6 +92,17 @@ impl SexprNode {
         if let SexprNode::List(list) = self {
             if let Some(SexprNode::Atom(atom)) = list.get(index + 1) {
                 return Some(atom.as_str());
+            }
+        }
+        None
+    }
+
+    /// Like `get_string_arg`, but preserves unquoted numeric tokens (such as
+    /// KiCad 4/5 pad numbers `(pad 1 smd ...)` or numeric values).
+    pub fn get_token_string_arg(&self, index: usize) -> Option<String> {
+        if let SexprNode::List(list) = self {
+            if let Some(SexprNode::Atom(atom)) = list.get(index + 1) {
+                return Some(atom.to_token_string());
             }
         }
         None

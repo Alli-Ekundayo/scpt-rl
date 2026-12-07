@@ -117,8 +117,10 @@ pub fn parse_pcb(content: &str) -> Result<RawPcbData> {
     // Extract nets
     for child in root.children() {
         if child.name() == Some("net") {
-            if let (Some(id_f), Some(name)) = (child.get_float_arg(0), child.get_string_arg(1)) {
-                nets.insert(id_f as u32, name.to_string());
+            if let (Some(id_f), Some(name)) =
+                (child.get_float_arg(0), child.get_token_string_arg(1))
+            {
+                nets.insert(id_f as u32, name);
             }
         }
     }
@@ -205,11 +207,26 @@ pub fn parse_pcb(content: &str) -> Result<RawPcbData> {
             }
             Some("zone") => {
                 if let Some(keepout_node) = child.get_child_by_name("keepout") {
-                    let layer = child
-                        .get_child_by_name("layer")
-                        .and_then(|l| l.get_string_arg(0))
-                        .unwrap_or("all")
-                        .to_string();
+                    let layer = if let Some(l_node) = child.get_child_by_name("layer") {
+                        l_node.get_string_arg(0).unwrap_or("all").to_string()
+                    } else if let Some(ls_node) = child.get_child_by_name("layers") {
+                        let names: Vec<&str> = ls_node
+                            .children()
+                            .iter()
+                            .filter_map(|c| match c {
+                                SexprNode::Atom(a) => Some(a.as_str()),
+                                _ => None,
+                            })
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if names.is_empty() {
+                            "all".to_string()
+                        } else {
+                            names.join(",")
+                        }
+                    } else {
+                        "all".to_string()
+                    };
                     let polygon = child
                         .get_child_by_name("polygon")
                         .and_then(|p| p.get_child_by_name("pts"))
@@ -234,12 +251,26 @@ pub fn parse_pcb(content: &str) -> Result<RawPcbData> {
                         .map(|s| s != "allowed")
                         .unwrap_or(true);
 
+                    let keepout_pads = keepout_node
+                        .get_child_by_name("pads")
+                        .and_then(|c| c.get_string_arg(0))
+                        .map(|s| s != "allowed")
+                        .unwrap_or(false);
+
+                    let keepout_footprints = keepout_node
+                        .get_child_by_name("footprints")
+                        .and_then(|c| c.get_string_arg(0))
+                        .map(|s| s != "allowed")
+                        .unwrap_or(false);
+
                     keepout_zones.push(KeepoutZoneRecord {
                         layer,
                         polygon,
                         keepout_tracks,
                         keepout_vias,
                         keepout_copperpour,
+                        keepout_pads,
+                        keepout_footprints,
                     });
                 }
             }
@@ -324,22 +355,22 @@ fn parse_footprint(node: &SexprNode) -> Result<RawFootprint> {
     for child in node.children() {
         if child.name() == Some("property") {
             if let (Some(prop_name), Some(prop_val)) =
-                (child.get_string_arg(0), child.get_string_arg(1))
+                (child.get_string_arg(0), child.get_token_string_arg(1))
             {
                 if prop_name.eq_ignore_ascii_case("Reference") {
-                    ref_des = prop_val.to_string();
+                    ref_des = prop_val;
                 } else if prop_name.eq_ignore_ascii_case("Value") {
-                    value = prop_val.to_string();
+                    value = prop_val;
                 }
             }
         } else if child.name() == Some("fp_text") {
             if let (Some(text_type), Some(text_val)) =
-                (child.get_string_arg(0), child.get_string_arg(1))
+                (child.get_string_arg(0), child.get_token_string_arg(1))
             {
                 if text_type == "reference" && ref_des.is_empty() {
-                    ref_des = text_val.to_string();
+                    ref_des = text_val;
                 } else if text_type == "value" && value.is_empty() {
-                    value = text_val.to_string();
+                    value = text_val;
                 }
             }
         }
@@ -390,7 +421,7 @@ fn parse_footprint(node: &SexprNode) -> Result<RawFootprint> {
 }
 
 fn parse_pad(node: &SexprNode) -> RawPad {
-    let number = node.get_string_arg(0).unwrap_or("").to_string();
+    let number = node.get_token_string_arg(0).unwrap_or_default();
     let pad_type = node.get_string_arg(1).unwrap_or("smd").to_string();
     let shape = node.get_string_arg(2).unwrap_or("rect").to_string();
 
@@ -443,8 +474,8 @@ fn parse_pad(node: &SexprNode) -> RawPad {
         if let Some(id_f) = net_node.get_float_arg(0) {
             net_id = id_f as u32;
         }
-        if let Some(name) = net_node.get_string_arg(1) {
-            net_name = name.to_string();
+        if let Some(name) = net_node.get_token_string_arg(1) {
+            net_name = name;
         }
     }
 

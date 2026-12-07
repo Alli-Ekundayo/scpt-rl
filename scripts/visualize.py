@@ -135,7 +135,7 @@ def plot_reward_curve(records: list[dict], out_dir: Path) -> Path | None:
             ys.append(val)
 
     fig, ax = plt.subplots(figsize=(10, 4.5))
-    if by_board:
+    if by_board and len(by_board) <= 10:
         for i, board_name in enumerate(sorted(by_board)):
             xs, ys = by_board[board_name]
             color = _PALETTE[i % len(_PALETTE)]
@@ -147,10 +147,10 @@ def plot_reward_curve(records: list[dict], out_dir: Path) -> Path | None:
         ax.set_title("SCPT-RL — Per-Step Reward over Training (by Board)")
         ax.legend(fontsize=8, ncol=2)
     else:
-        ax.plot(iters, rewards, color=_PALETTE[0], label="Mean Per-Step Reward")
-        _add_ema_line(ax, iters, rewards, color=_PALETTE[1], label="EMA (α=0.05)")
-        ax.set_title("SCPT-RL — Per-Step Reward over Training")
-        ax.legend()
+        ax.plot(iters, rewards, color=_PALETTE[0], alpha=0.30, linewidth=0.9, label=f"Per-iter ({len(by_board) or 1} boards)")
+        _add_ema_line(ax, iters, rewards, color=_PALETTE[1], alpha_ema=0.05, label="Overall EMA (α=0.05)")
+        ax.set_title(f"SCPT-RL — Per-Step Reward over Training ({len(by_board) or 1} boards)")
+        ax.legend(fontsize=9)
 
     ax.set_xlabel("Outer Iteration")
     ax.set_ylabel("Per-Step Reward (mean)")
@@ -188,7 +188,7 @@ def plot_episode_return_curve(records: list[dict], out_dir: Path) -> Path | None
         return None
 
     fig, ax = plt.subplots(figsize=(10, 4.5))
-    if by_board:
+    if by_board and len(by_board) <= 10:
         for i, board_name in enumerate(sorted(by_board)):
             xs, ys = by_board[board_name]
             color = _PALETTE[i % len(_PALETTE)]
@@ -199,9 +199,9 @@ def plot_episode_return_curve(records: list[dict], out_dir: Path) -> Path | None
                 ax.scatter(xs, ys, color=color, label=board_name)
         ax.legend(fontsize=8, ncol=2)
     else:
-        ax.plot(all_xs, all_ys, color=_PALETTE[0], label="Episode Return")
-        _add_ema_line(ax, all_xs, all_ys, color=_PALETTE[1], label="EMA (α=0.05)")
-        ax.legend()
+        ax.plot(all_xs, all_ys, color=_PALETTE[0], alpha=0.30, linewidth=0.9, label=f"Episode return ({len(by_board) or 1} boards)")
+        _add_ema_line(ax, all_xs, all_ys, color=_PALETTE[1], alpha_ema=0.05, label="Overall EMA (α=0.05)")
+        ax.legend(fontsize=9)
 
     ax.set_xlabel("Outer Iteration")
     ax.set_ylabel("Completed Episode Return")
@@ -246,47 +246,100 @@ def plot_episode_quality_curves(records: list[dict], out_dir: Path) -> Path | No
 
     fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(13, 4.5))
     all_boards = sorted(set(ratio_by_board) | set(infeas_by_board))
-    for i, board in enumerate(all_boards):
-        color = _PALETTE[i % len(_PALETTE)]
-        if board in ratio_by_board:
-            xs, ys = ratio_by_board[board]
-            ax_l.plot(xs, ys, color=color, alpha=0.35, linewidth=1.0)
-            if len(ys) >= 2:
-                _add_ema_line(ax_l, xs, ys, color=color, alpha_ema=0.15, label=board)
-            else:
-                ax_l.scatter(xs, ys, color=color, label=board)
-        if board in infeas_by_board:
-            inf_xs = infeas_by_board[board]
-            # Flag 100%-infeasible iterations explicitly rather than plotting partial HPWL.
-            label = f"{board} [INFEASIBLE]" if board not in ratio_by_board else None
+    many_boards = len(all_boards) > 10
+    if many_boards:
+        all_r_pts = sorted(
+            (x, y) for xs, ys in ratio_by_board.values() for x, y in zip(xs, ys)
+        )
+        all_inf_xs = sorted(x for xs in infeas_by_board.values() for x in xs)
+        for i, board in enumerate(all_boards):
+            color = _PALETTE[i % len(_PALETTE)]
+            if board in ratio_by_board:
+                xs, ys = ratio_by_board[board]
+                ax_l.plot(xs, ys, color=color, alpha=0.14, linewidth=0.8)
+        if all_r_pts:
+            r_xs = [p[0] for p in all_r_pts]
+            r_ys = [p[1] for p in all_r_pts]
+            _add_ema_line(ax_l, r_xs, r_ys, color=_PALETTE[0], alpha_ema=0.05, label=f"Overall EMA ({len(all_boards)} boards)")
+        if all_inf_xs:
             ax_l.scatter(
-                inf_xs,
-                [0.0] * len(inf_xs),
-                color=color,
+                all_inf_xs,
+                [0.0] * len(all_inf_xs),
+                color="#f78166",
                 marker="x",
                 s=36,
                 zorder=4,
-                label=label,
+                label=f"Infeasible ({len(all_inf_xs)})",
             )
+    else:
+        for i, board in enumerate(all_boards):
+            color = _PALETTE[i % len(_PALETTE)]
+            if board in ratio_by_board:
+                xs, ys = ratio_by_board[board]
+                ax_l.plot(xs, ys, color=color, alpha=0.35, linewidth=1.0)
+                if len(ys) >= 2:
+                    _add_ema_line(ax_l, xs, ys, color=color, alpha_ema=0.15, label=board)
+                else:
+                    ax_l.scatter(xs, ys, color=color, label=board)
+            if board in infeas_by_board:
+                inf_xs = infeas_by_board[board]
+                # Flag 100%-infeasible iterations explicitly rather than plotting partial HPWL.
+                label = f"{board} [INFEASIBLE]" if board not in ratio_by_board else None
+                ax_l.scatter(
+                    inf_xs,
+                    [0.0] * len(inf_xs),
+                    color=color,
+                    marker="x",
+                    s=36,
+                    zorder=4,
+                    label=label,
+                )
     ax_l.axhline(1.0, color="#f78166", linestyle="--", linewidth=1.0, label="Expert (=1.0)")
     ax_l.set_xlabel("Outer Iteration")
     ax_l.set_ylabel("Final HPWL / Expert HPWL (complete layouts)")
-    ax_l.set_title("Completed-Episode Wirelength (Feasible Only, by Board)")
-    ax_l.legend(fontsize=8, ncol=2)
+    ax_l.set_title(
+        f"Completed-Episode Wirelength ({len(all_boards)} boards)"
+        if many_boards
+        else "Completed-Episode Wirelength (Feasible Only, by Board)"
+    )
+    ax_l.legend(fontsize=8 if not many_boards else 9, ncol=2 if not many_boards else 1)
     ax_l.grid(True, alpha=0.4)
 
-    for i, board in enumerate(sorted(ov_by_board)):
-        xs, ys = ov_by_board[board]
-        color = _PALETTE[i % len(_PALETTE)]
-        ax_r.plot(xs, ys, color=color, alpha=0.35, linewidth=1.0)
-        if len(ys) >= 2:
-            _add_ema_line(ax_r, xs, ys, color=color, alpha_ema=0.15, label=board)
-        else:
-            ax_r.scatter(xs, ys, color=color, label=board)
+    ov_boards = sorted(ov_by_board)
+    if len(ov_boards) > 10:
+        all_ov_pts = sorted(
+            (x, y) for xs, ys in ov_by_board.values() for x, y in zip(xs, ys)
+        )
+        for i, board in enumerate(ov_boards):
+            xs, ys = ov_by_board[board]
+            color = _PALETTE[i % len(_PALETTE)]
+            ax_r.plot(xs, ys, color=color, alpha=0.14, linewidth=0.8)
+        if all_ov_pts:
+            _add_ema_line(
+                ax_r,
+                [p[0] for p in all_ov_pts],
+                [p[1] for p in all_ov_pts],
+                color=_PALETTE[2],
+                alpha_ema=0.05,
+                label=f"Overall EMA ({len(ov_boards)} boards)",
+            )
+    else:
+        for i, board in enumerate(ov_boards):
+            xs, ys = ov_by_board[board]
+            color = _PALETTE[i % len(_PALETTE)]
+            ax_r.plot(xs, ys, color=color, alpha=0.35, linewidth=1.0)
+            if len(ys) >= 2:
+                _add_ema_line(ax_r, xs, ys, color=color, alpha_ema=0.15, label=board)
+            else:
+                ax_r.scatter(xs, ys, color=color, label=board)
     ax_r.set_xlabel("Outer Iteration")
     ax_r.set_ylabel("True Overlap (mm²)")
-    ax_r.set_title("Completed-Episode Component Overlap (by Board)")
-    ax_r.legend(fontsize=8, ncol=2)
+    ax_r.set_title(
+        f"Completed-Episode Component Overlap ({len(ov_boards)} boards)"
+        if len(ov_boards) > 10
+        else "Completed-Episode Component Overlap (by Board)"
+    )
+    ax_r.legend(fontsize=8 if len(ov_boards) <= 10 else 9, ncol=2 if len(ov_boards) <= 10 else 1)
     ax_r.grid(True, alpha=0.4)
 
     fig.suptitle("SCPT-RL — Completed Episode Quality Metrics", y=1.02)

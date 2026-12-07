@@ -47,19 +47,27 @@ class MomentumDualUpdater:
             return float(self.alpha.get(name, self.alpha.get("default", 1.0)))
         return float(self.alpha)
 
-    def update(self, phi_c_by_name: dict[str, float]) -> dict[str, float]:
+    def update(
+        self,
+        phi_c_by_name: dict[str, float],
+        applicable: dict[str, bool] | None = None,
+    ) -> dict[str, float]:
         """Apply one dual-ascent step. Returns the updated λ values.
 
-        Each constraint's update:
+        Each applicable constraint's update:
             ema_i = decay * ema_i + (1 - decay) * phi_c_i
             lambda_i = clamp(lambda_i + alpha_i * ema_i, 0, max_lambda)
 
-        The clamping to [0, max_lambda] enforces dual feasibility — λ for
-        satisfied constraints (negative phi_c) decays back toward 0 instead of
-        going negative.
+        When ``applicable`` is provided and ``applicable.get(n, True)`` is
+        False (e.g. a rollout on a board with zero protection parts or decaps),
+        both ``_ema[n]`` and ``_lambdas[n]`` remain frozen so non-applicable
+        boards do not falsely decay λ toward 0.
         """
         out: dict[str, float] = {}
         for n in self.constraint_names:
+            if applicable is not None and not applicable.get(n, True):
+                out[n] = self._lambdas[n]
+                continue
             phi = phi_c_by_name.get(n, 0.0)
             self._ema[n] = self.ema_decay * self._ema[n] + (1.0 - self.ema_decay) * phi
             step_alpha = self._alpha_for(n)

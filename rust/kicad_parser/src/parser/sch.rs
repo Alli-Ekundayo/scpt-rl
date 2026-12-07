@@ -96,8 +96,8 @@ fn parse_lib_pin(node: &SexprNode) -> Option<PinInfo> {
     }
 
     if let Some(num_node) = node.get_child_by_name("number") {
-        if let Some(n) = num_node.get_string_arg(0) {
-            number = n.to_string();
+        if let Some(n) = num_node.get_token_string_arg(0) {
+            number = n;
         }
     }
 

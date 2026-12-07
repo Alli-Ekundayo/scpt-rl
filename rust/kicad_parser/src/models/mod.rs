@@ -138,6 +138,12 @@ pub struct KeepoutZoneRecord {
     pub keepout_vias: bool,
     /// Whether copper pour is forbidden in this zone.
     pub keepout_copperpour: bool,
+    /// Whether pads are forbidden in this zone (KiCad 6+).
+    #[serde(default)]
+    pub keepout_pads: bool,
+    /// Whether footprints/components are forbidden in this zone (KiCad 6+).
+    #[serde(default)]
+    pub keepout_footprints: bool,
 }
 
 /// Represents a single physical component footprint on the PCB.

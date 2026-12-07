@@ -174,8 +174,16 @@ def _build_bc_cfg(cfg: SimpleNamespace) -> SimpleNamespace:
         max_grid_cells=getattr(cfg.env, "max_grid_cells", None),
         min_spacing_mm=cfg.env.min_spacing_mm,
         n_rotations=max(1, int(getattr(cfg.env, "n_rotations", 1))),
-        mask_geometry=getattr(cfg.env, "mask_geometry", "pad_hull"),
+        mask_geometry=getattr(cfg.env, "mask_geometry", "courtyard_fallback"),
         filter_non_components=bool(getattr(cfg.env, "filter_non_components", True)),
+        lock_mechanical_parts=bool(getattr(cfg.env, "lock_mechanical_parts", False)),
+        parent_first_ordering=bool(getattr(cfg.env, "parent_first_ordering", True)),
+        edge_clearance_mm=float(getattr(cfg.env, "edge_clearance_mm", 0.0)),
+        enforce_keepouts=bool(getattr(cfg.env, "enforce_keepouts", True)),
+        enforce_edge_parts=bool(getattr(cfg.env, "enforce_edge_parts", False)),
+        edge_io_band_mm=float(getattr(cfg.env, "edge_io_band_mm", 3.5)),
+        enforce_hv_creepage=bool(getattr(cfg.env, "enforce_hv_creepage", False)),
+        hv_creepage_mm=float(getattr(cfg.env, "hv_creepage_mm", 2.0)),
         d=cfg.model.d,
         pair_dim=cfg.model.pair_dim,
         epochs=getattr(cfg.bc, "epochs", 1),
@@ -341,6 +349,9 @@ def _run_heldout_eval(
     # Default held-out greedy eval to true IEEE fp32 (no bf16 / no TF32 truncation)
     # so greedy argmax and best.pt selection are strictly reproducible.
     eval_precision = str(getattr(cfg, "eval_precision", "fp32"))
+    max_excess_ov_frac = float(
+        getattr(getattr(cfg, "eval", None), "max_excess_overlap_frac", 0.002)
+    )
     prev_tf32 = bool(getattr(cfg, "allow_tf32", True))
     if eval_precision == "fp32":
         configure_torch_backends(allow_tf32=False)
@@ -355,6 +366,7 @@ def _run_heldout_eval(
             stochastic=False,
             n_episodes=1,
             precision=eval_precision,
+            max_excess_overlap_frac=max_excess_ov_frac,
         )
     finally:
         if eval_precision == "fp32":
@@ -384,13 +396,17 @@ def _run_heldout_eval(
         if summary["mean_overlap_mm2"] is not None
         else "n/a"
     )
+    ex_ov_str = f"{summary.get('mean_excess_overlap_mm2', 0.0):.2f}mm²"
+    gate_tag = "OK" if summary.get("overlap_compliant", False) else "OVERLAP-EXCEEDED"
     logger.info(
-        "[%05d] Held-out greedy (%d boards): score=%.4f  hpwl_gmean=%s  overlap=%s  infeas=%.1f%%%s",
+        "[%05d] Held-out greedy (%d boards): score=%.4f [%s]  hpwl_gmean=%s  overlap=%s (excess=%s)  infeas=%.1f%%%s",
         outer_iter,
         summary["n_boards"],
         score,
+        gate_tag,
         gmean_str,
         ov_str,
+        ex_ov_str,
         100.0 * summary["infeasible_rate"],
         "  ★ NEW BEST" if is_best else f"  (best={best_state['score']:.4f} @ iter {best_state['iter']})",
     )
@@ -402,6 +418,8 @@ def _run_heldout_eval(
             "eval/heldout_score": score,
             "eval/heldout_hpwl_ratio_gmean": summary["hpwl_ratio_gmean"],
             "eval/heldout_overlap_mm2_mean": summary["mean_overlap_mm2"],
+            "eval/heldout_excess_overlap_mm2_mean": summary.get("mean_excess_overlap_mm2"),
+            "eval/heldout_overlap_compliant": bool(summary.get("overlap_compliant", False)),
             "eval/heldout_infeasible_rate": summary["infeasible_rate"],
             "eval/heldout_return_mean": summary["mean_return"],
             "eval/is_best": is_best,
@@ -410,6 +428,7 @@ def _run_heldout_eval(
                     "hpwl_ratio": b["hpwl_ratio"],
                     "final_hpwl_mm": b["final_hpwl_mm"],
                     "final_overlap_mm2": b["final_overlap_mm2"],
+                    "excess_overlap_mm2": b.get("excess_overlap_mm2"),
                     "infeasible_rate": b["infeasible_rate"],
                 }
                 for b in summary["per_board"]
@@ -424,6 +443,8 @@ def _run_heldout_eval(
                 "eval/heldout_score": score,
                 "eval/heldout_hpwl_ratio_gmean": summary["hpwl_ratio_gmean"],
                 "eval/heldout_overlap_mm2_mean": summary["mean_overlap_mm2"],
+                "eval/heldout_excess_overlap_mm2_mean": summary.get("mean_excess_overlap_mm2"),
+                "eval/heldout_overlap_compliant": float(bool(summary.get("overlap_compliant", False))),
                 "eval/heldout_infeasible_rate": summary["infeasible_rate"],
             }
             for b in summary["per_board"]:
@@ -510,6 +531,7 @@ def run_ppo_phase(
         constraint_critic_lr=getattr(cfg.ppo, "constraint_critic_lr", cfg.ppo.lr / 5.0),
         critic_warmup_iters=getattr(cfg.ppo, "critic_warmup_iters", 0),
         kl_coef=getattr(cfg.ppo, "kl_coef", 0.0),
+        normalize_loss_by_lambda=bool(getattr(cfg.ppo, "normalize_loss_by_lambda", False)),
         epochs=cfg.ppo.epochs,
         minibatch_size=cfg.ppo.minibatch_size,
         finish_episode=bool(getattr(cfg.ppo, "finish_episode", False)),
@@ -767,20 +789,8 @@ def run_ppo_phase(
 def _build_envs(board_paths: list[str], cfg: SimpleNamespace):
     """Try to build PcbPlacementEnv instances; fall back gracefully if Rust wheel missing."""
     try:
-        from scpt.env.pcb_env import EnvConfig, PcbPlacementEnv
-        env_cfg = EnvConfig(
-            grid_resolution_mm=cfg.env.grid_resolution_mm,
-            max_grid_cells=getattr(cfg.env, "max_grid_cells", None),
-            min_spacing_mm=cfg.env.min_spacing_mm,
-            n_rotations=max(1, int(getattr(cfg.env, "n_rotations", 1))),
-            mask_geometry=getattr(cfg.env, "mask_geometry", "pad_hull"),
-            filter_non_components=bool(getattr(cfg.env, "filter_non_components", True)),
-            normalize_hpwl_by_expert=bool(getattr(cfg.env, "normalize_hpwl_by_expert", True)),
-            clearance_excess_over_expert=bool(getattr(cfg.env, "clearance_excess_over_expert", True)),
-            expert_cut_cost=getattr(cfg.env, "expert_cut_cost", 1.0),
-            infeasible_penalty=getattr(cfg.env, "infeasible_penalty", 15.0),
-            spread_shaping_weight=getattr(cfg.env, "spread_shaping_weight", 0.1),
-        )
+        from scpt.env.pcb_env import PcbPlacementEnv, env_config_from_ns
+        env_cfg = env_config_from_ns(cfg.env)
         envs = []
         for p in board_paths:
             try:

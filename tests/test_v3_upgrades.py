@@ -138,7 +138,13 @@ def test_expert_replay_legality_telescoping_and_zero_random_deadlock(board_name:
     if not board.exists():
         pytest.skip(f"{board_name} missing")
 
-    cfg = EnvConfig(grid_resolution_mm=0.5, max_grid_cells=12000, min_spacing_mm=0.2, n_rotations=4)
+    cfg = EnvConfig(
+        grid_resolution_mm=0.5,
+        max_grid_cells=12000,
+        min_spacing_mm=0.2,
+        n_rotations=4,
+        mask_geometry="pad_hull",
+    )
     env = PcbPlacementEnv(board, cfg)
     obs, _ = env.reset(seed=42)
     exp_pos = json.loads(env._expert_json)["placement"]["positions"]

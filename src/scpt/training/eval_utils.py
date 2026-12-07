@@ -44,14 +44,15 @@ def prepare_eval_obs(
         prepared["placed_xy"] = torch.zeros(0, 2, dtype=torch.float32, device=device)
         return prepared
 
+    semantics = env.current_semantics() if hasattr(env, "current_semantics") else None
     with torch.no_grad(), get_autocast_context(device, precision):
         _, z_star, Z_placed = encode_design(
-            design, encoder, active_idx, placed_indices, edge_index=edge_index
+            design, encoder, active_idx, placed_indices, edge_index=edge_index, semantics=semantics
         )
     z_star = z_star.float().to(device)
     Z_placed = Z_placed.float().to(device)
 
-    pair_features = build_pair_features(design, active_idx, placed_indices)
+    pair_features = build_pair_features(design, active_idx, placed_indices, semantics=semantics)
     if pair_features.shape[-1] != pair_dim:
         F_pair = torch.zeros(len(placed_indices), pair_dim, dtype=torch.float32, device=device)
         if pair_features.numel() > 0:
@@ -232,16 +233,19 @@ def evaluate_policy_on_boards(
     stochastic: bool = False,
     n_episodes: int = 1,
     precision: str = "fp32",
-    overlap_penalty_weight: float = 10.0,
+    overlap_penalty_weight: float = 50.0,
+    max_excess_overlap_frac: float = 0.002,
 ) -> dict[str, Any]:
-    """Evaluate a policy across multiple boards and compute a composite selection score.
+    """Evaluate a policy across multiple boards and compute a hard-gated selection score.
 
-    The composite ``selection_score`` (lower is better) combines:
-      - Geometric mean of ``final_hpwl_mm / expert_hpwl_mm`` across boards
-        (infeasible rollouts receive a penalty ratio of 5.0).
-      - ``overlap_penalty_weight`` × mean excess overlap area fraction above the
-        expert layout (prevents selecting reward-hacking overlapping checkpoints).
-      - ``2.0`` × infeasible episode rate.
+    The ``selection_score`` (lower is better) uses a lexicographic compliance gate so
+    overlap-cheating checkpoints can NEVER beat courtyard-compliant layouts:
+      - **Compliant** (``infeasible_rate == 0.0`` and
+        ``mean_excess_overlap_frac <= max_excess_overlap_frac``):
+        ``selection_score = eff_gmean`` (pure geometric-mean HPWL / expert ratio).
+      - **Non-compliant** (excess courtyard overlap above expert exceeds budget, or
+        any board deadlocks):
+        ``selection_score = 100.0 + eff_gmean + overlap_penalty_weight * mean_excess_ov + 20.0 * mean_infeas``.
     """
     was_pol_training = policy.training
     was_enc_training = encoder.training if encoder is not None else False
@@ -253,8 +257,11 @@ def evaluate_policy_on_boards(
     ratios_for_gmean: list[float] = []
     eff_ratios: list[float] = []
     overlaps: list[float] = []
+    expert_overlaps: list[float] = []
+    excess_overlaps_mm2: list[float] = []
     pad_overlaps: list[float] = []
     excess_overlap_fracs: list[float] = []
+    boards_exceeding_expert = 0
     returns: list[float] = []
     infeasible_flags: list[float] = []
 
@@ -289,9 +296,15 @@ def evaluate_policy_on_boards(
 
             returns.append(mean_ret)
             infeasible_flags.append(inf_rate)
+            expert_overlaps.append(exp_ov)
+            excess_ov_mm2 = None
             if mean_ov is not None:
                 overlaps.append(mean_ov)
-                excess_overlap_fracs.append(max(0.0, mean_ov - exp_ov) / max(board_area, 1.0))
+                excess_ov_mm2 = max(0.0, mean_ov - exp_ov)
+                excess_overlaps_mm2.append(excess_ov_mm2)
+                excess_overlap_fracs.append(excess_ov_mm2 / max(board_area, 1.0))
+                if excess_ov_mm2 > 1e-3:
+                    boards_exceeding_expert += 1
             if mean_pad_ov is not None:
                 pad_overlaps.append(mean_pad_ov)
             if mean_ratio is not None and inf_rate == 0.0:
@@ -312,6 +325,7 @@ def evaluate_policy_on_boards(
                 "hpwl_ratio": mean_ratio,
                 "final_overlap_mm2": mean_ov,
                 "expert_overlap_mm2": exp_ov,
+                "excess_overlap_mm2": excess_ov_mm2,
                 "final_pad_overlap_mm2": mean_pad_ov,
                 "expert_pad_overlap_mm2": exp_pad_ov,
                 "infeasible_rate": inf_rate,
@@ -329,20 +343,37 @@ def evaluate_policy_on_boards(
         if excess_overlap_fracs
         else 0.0
     )
-    mean_infeas = (sum(infeasible_flags) / len(infeasible_flags)) if infeasible_flags else 0.0
-    selection_score = (
-        (eff_gmean if eff_gmean is not None else float("inf"))
-        + overlap_penalty_weight * mean_excess_ov
-        + 2.0 * mean_infeas
+    mean_excess_ov_mm2 = (
+        sum(excess_overlaps_mm2) / len(excess_overlaps_mm2)
+        if excess_overlaps_mm2
+        else 0.0
     )
+    mean_infeas = (sum(infeasible_flags) / len(infeasible_flags)) if infeasible_flags else 0.0
+    overlap_compliant = (
+        mean_infeas == 0.0 and mean_excess_ov <= float(max_excess_overlap_frac)
+    )
+    base_hpwl = eff_gmean if eff_gmean is not None else float("inf")
+    if overlap_compliant:
+        selection_score = base_hpwl
+    else:
+        selection_score = (
+            100.0
+            + base_hpwl
+            + overlap_penalty_weight * mean_excess_ov
+            + 20.0 * mean_infeas
+        )
 
     return {
         "n_boards": len(per_board),
         "mean_return": (sum(returns) / len(returns)) if returns else None,
         "hpwl_ratio_gmean": gmean_ratio,
         "mean_overlap_mm2": (sum(overlaps) / len(overlaps)) if overlaps else None,
+        "mean_expert_overlap_mm2": (sum(expert_overlaps) / len(expert_overlaps)) if expert_overlaps else None,
+        "mean_excess_overlap_mm2": mean_excess_ov_mm2,
         "mean_pad_overlap_mm2": (sum(pad_overlaps) / len(pad_overlaps)) if pad_overlaps else None,
         "mean_excess_overlap_frac": mean_excess_ov,
+        "n_boards_exceeding_expert_overlap": boards_exceeding_expert,
+        "overlap_compliant": overlap_compliant,
         "infeasible_rate": mean_infeas,
         "selection_score": selection_score,
         "per_board": per_board,

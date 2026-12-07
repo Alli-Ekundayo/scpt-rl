@@ -17,7 +17,10 @@ from typing import Any
 
 import torch
 
+from scpt.semantics import DesignSemantics, annotate_design_semantics
 from scpt.utils import polygon_area
+
+DEFAULT_PAIR_DIM = 20
 
 
 # ---------------------------------------------------------------------------
@@ -194,21 +197,23 @@ def build_pair_features(
     design: dict[str, Any],
     active_idx: int,
     placed_indices: list[int],
+    semantics: DesignSemantics | None = None,
 ) -> torch.Tensor:
-    """Build the 14-dim live pair feature tensor used by the policy.
+    """Build the 20-dim live pair feature tensor used by the policy.
 
-    The features are intentionally simple and deterministic so they can be
-    computed directly from parsed board data at rollout time:
-    - shared net indicators split by role
-    - diff-pair partner flag
-    - same functional-cluster flag
-    - net-count / degree context
-    - relative geometry between the active component and each placed component
-    - netclass compatibility
+    First 14 channels match legacy v1–v4 verbatim (so older ``pair_dim=14``
+    checkpoints slice cleanly); channels 14..19 add PCB domain relationships:
+      - [14] is_decap_for_ic (decap <-> parent IC on same power rail)
+      - [15] is_bulk_for_parent (bulk cap <-> regulator / power connector)
+      - [16] is_protection_link (ESD/TVS/fuse <-> connector or downstream IC)
+      - [17] is_crystal_for_ic (crystal <-> parent IC)
+      - [18] same_domain (both parts in the same functional domain)
+      - [19] cross_noisy_sensitive (analog <-> power/RF separation cue)
     """
     if not placed_indices:
-        return torch.zeros((0, 14), dtype=torch.float32)
+        return torch.zeros((0, DEFAULT_PAIR_DIM), dtype=torch.float32)
 
+    sem = semantics if semantics is not None else annotate_design_semantics(design)
     components = design.get("components", [])
     nets = design.get("nets", [])
     cluster_ids = functional_clusters(design) if components else []
@@ -219,6 +224,42 @@ def build_pair_features(
         for net in nets
         if net.get("name")
     }
+
+    # Pre-index semantic parent-child relationships involving active_idx -> O(1) lookup.
+    decap_partners: set[int] = set()
+    for link in sem.decap_links:
+        if link.cap_idx == active_idx:
+            decap_partners.update(link.parent_ic_indices)
+        elif active_idx in link.parent_ic_indices:
+            decap_partners.add(link.cap_idx)
+
+    bulk_partners: set[int] = set()
+    for link in sem.bulk_cap_links:
+        if link.cap_idx == active_idx:
+            bulk_partners.update(link.parent_indices)
+        elif active_idx in link.parent_indices:
+            bulk_partners.add(link.cap_idx)
+
+    prot_partners: set[int] = set()
+    for link in sem.protection_links:
+        if link.prot_idx == active_idx:
+            prot_partners.add(link.connector_idx)
+            prot_partners.update(link.downstream_ic_indices)
+        elif link.connector_idx == active_idx or active_idx in link.downstream_ic_indices:
+            prot_partners.add(link.prot_idx)
+
+    xtal_partners: set[int] = set()
+    for link in sem.crystal_links:
+        if link.crystal_idx == active_idx:
+            xtal_partners.add(link.parent_ic_idx)
+        elif link.parent_ic_idx == active_idx:
+            xtal_partners.add(link.crystal_idx)
+
+    active_domain = (
+        sem.components[active_idx].domain
+        if 0 <= active_idx < len(sem.components)
+        else "digital"
+    )
 
     # Build {net_name: role} once — O(|nets|) — so per-component lookups are O(1)
     # instead of the previous O(|active_nets| * |all_nets|) linear scan.
@@ -239,7 +280,7 @@ def build_pair_features(
         else None
     )
 
-    out = torch.zeros((len(placed_indices), 14), dtype=torch.float32)
+    out = torch.zeros((len(placed_indices), DEFAULT_PAIR_DIM), dtype=torch.float32)
     for row, placed_idx in enumerate(placed_indices):
         if placed_idx >= len(components):
             continue
@@ -263,6 +304,21 @@ def build_pair_features(
             same_cluster = 1.0 if cluster_ids[active_idx] == cluster_ids[placed_idx] else 0.0
         same_netclass = 1.0 if active_netclass and active_netclass == _component_netclass(components[placed_idx]) else 0.0
 
+        placed_domain = (
+            sem.components[placed_idx].domain
+            if 0 <= placed_idx < len(sem.components)
+            else "digital"
+        )
+        same_domain = 1.0 if active_domain == placed_domain else 0.0
+        cross_noisy_sensitive = (
+            1.0
+            if (
+                (active_domain == "analog" and placed_domain in ("power", "rf"))
+                or (placed_domain == "analog" and active_domain in ("power", "rf"))
+            )
+            else 0.0
+        )
+
         out[row] = torch.tensor(
             [
                 1.0 if shared_names else 0.0,
@@ -279,6 +335,12 @@ def build_pair_features(
                 dx / board_scale,
                 dy / board_scale,
                 same_netclass,
+                1.0 if placed_idx in decap_partners else 0.0,
+                1.0 if placed_idx in bulk_partners else 0.0,
+                1.0 if placed_idx in prot_partners else 0.0,
+                1.0 if placed_idx in xtal_partners else 0.0,
+                same_domain,
+                cross_noisy_sensitive,
             ],
             dtype=torch.float32,
         )

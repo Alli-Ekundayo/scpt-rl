@@ -137,6 +137,10 @@ pub struct Pad {
     pub layers: LayerSet,
     pub electrical_proxy: PinElectricalProxy,
     pub electrical_proxy_confidence: f64,
+    #[serde(default)]
+    pub pin_number: Option<String>,
+    #[serde(default)]
+    pub pin_name: Option<String>,
 }
 
 /// A component footprint: its pads plus courtyard / silkscreen graphics.
@@ -212,6 +216,18 @@ pub struct Netclass {
 pub struct Keepout {
     pub polygon: Polygon,
     pub layers: LayerSet,
+    #[serde(default)]
+    pub forbids_tracks: bool,
+    #[serde(default)]
+    pub forbids_vias: bool,
+    #[serde(default)]
+    pub forbids_pads: bool,
+    #[serde(default)]
+    pub forbids_copperpour: bool,
+    #[serde(default)]
+    pub forbids_footprints: bool,
+    #[serde(default)]
+    pub forbids_placement: bool,
 }
 
 /// Board outline, keepouts, and overall bounds.
@@ -300,12 +316,14 @@ mod tests {
                                   local_pos: Vec2(-0.5, 0.0), size: None, drill: None,
                                   layers: LayerSet::all_copper(),
                                   electrical_proxy: PinElectricalProxy::Passive,
-                                  electrical_proxy_confidence: 1.0 },
+                                  electrical_proxy_confidence: 1.0,
+                                  pin_number: None, pin_name: None },
                             Pad { net_name: "N1".into(), shape: PadShape::Circle,
                                   local_pos: Vec2(0.5, 0.0), size: None, drill: None,
                                   layers: LayerSet::all_copper(),
                                   electrical_proxy: PinElectricalProxy::Passive,
-                                  electrical_proxy_confidence: 1.0 },
+                                  electrical_proxy_confidence: 1.0,
+                                  pin_number: None, pin_name: None },
                         ],
                         // R1 courtyard: area 1.28
                         courtyard: Polygon::rect(Rect { x: -0.8, y: -0.4, w: 1.6, h: 0.8 }),
@@ -323,12 +341,14 @@ mod tests {
                                   local_pos: Vec2(-0.3, 0.0), size: None, drill: None,
                                   layers: LayerSet::all_copper(),
                                   electrical_proxy: PinElectricalProxy::Passive,
-                                  electrical_proxy_confidence: 1.0 },
+                                  electrical_proxy_confidence: 1.0,
+                                  pin_number: None, pin_name: None },
                             Pad { net_name: "GND".into(), shape: PadShape::Rect,
                                   local_pos: Vec2(0.3, 0.0), size: None, drill: None,
                                   layers: LayerSet::all_copper(),
                                   electrical_proxy: PinElectricalProxy::Passive,
-                                  electrical_proxy_confidence: 1.0 },
+                                  electrical_proxy_confidence: 1.0,
+                                  pin_number: None, pin_name: None },
                         ],
                         // C1 courtyard: area 2.0 (larger, so placed first)
                         courtyard: Polygon::rect(Rect { x: -1.0, y: -0.5, w: 2.0, h: 1.0 }),
