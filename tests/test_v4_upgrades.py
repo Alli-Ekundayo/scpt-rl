@@ -60,6 +60,7 @@ def test_courtyard_fallback_zero_pad_overlap_and_zero_deadlock(
         n_rotations=4,
         mask_geometry="courtyard_fallback",
         filter_non_components=True,
+        parent_first_ordering=False,
     )
     env = PcbPlacementEnv(board_path, cfg)
     for seed in (10, 11):

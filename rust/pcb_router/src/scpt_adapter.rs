@@ -208,8 +208,8 @@ pub fn scpt_json_to_kicad_db(design_json: &str) -> Result<KicadPcbDatabase, Stri
         layer_id_to_name.insert(l.id, l.name.clone());
     }
 
-    // Build netclasses.
-    let netclasses: Vec<Netclass> = d.netclasses.values().map(|nc| Netclass {
+    // Build netclasses in deterministic alphabetical order.
+    let mut netclasses: Vec<Netclass> = d.netclasses.values().map(|nc| Netclass {
         name: nc.name.clone(),
         description: String::new(),
         clearance: nc.clearance,
@@ -219,6 +219,7 @@ pub fn scpt_json_to_kicad_db(design_json: &str) -> Result<KicadPcbDatabase, Stri
         uvia_dia: 0.3,
         uvia_drill: 0.1,
     }).collect();
+    netclasses.sort_by(|a, b| a.name.cmp(&b.name));
 
     // O(1) pad -> net_id lookup (1-based; router uses net_id > 0 filter).
     let mut pad_to_net_id: HashMap<(usize, usize), i32> = HashMap::new();

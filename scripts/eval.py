@@ -169,6 +169,11 @@ def eval_bc_details(
             edge_io_band_mm=float(getattr(cfg.env, "edge_io_band_mm", 3.5)),
             enforce_hv_creepage=bool(getattr(cfg.env, "enforce_hv_creepage", False)),
             hv_creepage_mm=float(getattr(cfg.env, "hv_creepage_mm", 2.0)),
+            enforce_parent_rings=bool(getattr(cfg.env, "enforce_parent_rings", False)),
+            decap_ring_mm=float(getattr(cfg.env, "decap_ring_mm", 8.0)),
+            crystal_ring_mm=float(getattr(cfg.env, "crystal_ring_mm", 10.0)),
+            protection_ring_mm=float(getattr(cfg.env, "protection_ring_mm", 14.0)),
+            diff_pair_ring_mm=float(getattr(cfg.env, "diff_pair_ring_mm", 12.0)),
             d=model_d,
             pair_dim=model_pair_dim,
             epochs=1,
@@ -481,16 +486,35 @@ def main(argv: list[str] | None = None) -> dict:
                             r_stats = routed_data.get("routes", {}).get("stats", {})
                             r_stats["route_time_s"] = round(t_route, 3)
                             r_stats["routed_mode"] = routed_mode
+                            # Deterministic expert routing baseline for apples-to-apples comparison
+                            exp_routed = json.loads(
+                                route(
+                                    env._expert_json,
+                                    num_iterations=args.route_iterations,
+                                    grid_scale=args.route_grid_scale,
+                                )
+                            )
+                            exp_r = exp_routed.get("routes", {}).get("stats", {})
+                            r_stats["expert_routed_nets"] = exp_r.get("num_routed_nets", 0)
+                            r_stats["expert_wirelength_mm"] = exp_r.get("wirelength_mm", 0.0)
+                            r_stats["expert_num_vias"] = exp_r.get("num_vias", 0)
+                            e_wl = float(exp_r.get("wirelength_mm", 0.0))
+                            p_wl = float(r_stats.get("wirelength_mm", 0.0))
+                            r_stats["routed_wl_ratio"] = round(p_wl / e_wl, 3) if (e_wl > 1e-3 and p_wl > 1e-3) else None
                             board_entry["routing_stats"] = r_stats
+                            wl_r_s = f" ({r_stats['routed_wl_ratio']:.2f}x exp)" if r_stats.get("routed_wl_ratio") else ""
                             logger.info(
-                                "  %s routed [%s]: %d/%d nets (%.1f%%) wirelength=%.1fmm vias=%d time=%.2fs",
+                                "  %s routed [%s]: %d/%d nets (exp %d/%d) wirelength=%.1fmm%s vias=%d (exp %d) time=%.2fs",
                                 Path(board_path).name,
                                 routed_mode,
                                 r_stats.get("num_routed_nets", 0),
                                 r_stats.get("total_nets", 0),
-                                r_stats.get("completion_rate", 0.0) * 100.0,
-                                r_stats.get("wirelength_mm", 0.0),
+                                r_stats.get("expert_routed_nets", 0),
+                                r_stats.get("total_nets", 0),
+                                p_wl,
+                                wl_r_s,
                                 r_stats.get("num_vias", 0),
+                                r_stats.get("expert_num_vias", 0),
                                 t_route,
                             )
                         except Exception as route_err:
@@ -644,17 +668,20 @@ def _print_summary(results: dict) -> None:
             print(f"    λ_{k}: {v:.6f}")
     has_routing = any("routing_stats" in b for b in results.get("per_board", []))
     if has_routing:
-        print("  Post-Placement Routing:")
+        print("  Post-Placement Routing (Policy vs Expert):")
         for b in results["per_board"]:
             if "routing_stats" in b:
                 rs = b["routing_stats"]
                 b_name = Path(b["board"]).name
                 mode_tag = rs.get("routed_mode", "greedy")
                 n_r = rs.get("num_routed_nets", 0)
+                n_e = rs.get("expert_routed_nets", n_r)
                 n_t = rs.get("total_nets", 0)
+                wl_r = f"{rs['routed_wl_ratio']:.2f}x" if rs.get("routed_wl_ratio") else "  n/a"
                 print(
-                    f"    {b_name:28s} [{mode_tag:6s}] | Nets: {n_r:3d}/{n_t:<3d} ({rs.get('completion_rate', 0.0)*100.0:5.1f}%) | "
-                    f"WL: {rs.get('wirelength_mm', 0.0):6.1f}mm | Vias: {rs.get('num_vias', 0):3d} | "
+                    f"    {b_name:28s} [{mode_tag:6s}] | Nets: {n_r:3d}/{n_t:<3d} (exp {n_e:3d}) | "
+                    f"WL: {rs.get('wirelength_mm', 0.0):6.1f}mm ({wl_r}) | "
+                    f"Vias: {rs.get('num_vias', 0):3d} (exp {rs.get('expert_num_vias', 0):3d}) | "
                     f"Time: {rs.get('route_time_s', 0.0):.2f}s"
                 )
     print("=" * 72 + "\n")

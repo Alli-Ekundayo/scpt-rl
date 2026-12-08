@@ -316,6 +316,9 @@ class PPOEALTrainer:
         # Warmup counter, AMP precision, rollout/KL controls, and optional frozen BC reference policy.
         self.critic_warmup_iters: int = int(getattr(cfg, "critic_warmup_iters", 0))
         self.kl_coef: float = float(getattr(cfg, "kl_coef", 0.0))
+        self.bc_aux_coef: float = float(getattr(cfg, "bc_aux_coef", 0.0))
+        self.bc_aux_batch_size: int = max(1, int(getattr(cfg, "bc_aux_batch_size", 8)))
+        self.bc_aux_sigma_cells: float = float(getattr(cfg, "bc_aux_sigma_cells", 1.5))
         self.normalize_loss_by_lambda: bool = bool(getattr(cfg, "normalize_loss_by_lambda", False))
         self.finish_episode: bool = bool(getattr(cfg, "finish_episode", False))
         max_steps_raw = getattr(cfg, "max_steps_per_iter", None)
@@ -328,6 +331,8 @@ class PPOEALTrainer:
         self._update_count: int = 0
         self._ref_policy: nn.Module | None = None
         self._ref_encoder: nn.Module | None = None
+        self._bc_aux_steps: list[dict] = []
+        self._bc_aux_rng = np.random.default_rng(int(getattr(cfg, "seed", 42)))
 
         # Lazy import to avoid circular deps.
         from scpt.agent.lagrangian import MomentumDualUpdater
@@ -378,6 +383,75 @@ class PPOEALTrainer:
                 p.requires_grad_(False)
         else:
             self._ref_encoder = None
+
+    def set_bc_reference_from_checkpoint(self, ckpt_path: str) -> bool:
+        """Load the frozen KL-anchor reference from a saved iter-0 BC checkpoint.
+
+        Preserves the true BC prior across ``--resume`` instead of re-anchoring
+        KL to an intermediate PPO checkpoint.
+        """
+        try:
+            try:
+                ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+            except Exception:
+                ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            ref_pol = copy.deepcopy(self.policy).to(self.device)
+            ref_pol.load_state_dict(ckpt["policy_state"])
+            ref_pol.eval()
+            for p in ref_pol.parameters():
+                p.requires_grad_(False)
+            self._ref_policy = ref_pol
+
+            if self.encoder is not None and "encoder_state" in ckpt:
+                ref_enc = copy.deepcopy(self.encoder).to(self.device)
+                ref_enc.load_state_dict(ckpt["encoder_state"])
+                ref_enc.eval()
+                for p in ref_enc.parameters():
+                    p.requires_grad_(False)
+                self._ref_encoder = ref_enc
+            else:
+                self._ref_encoder = None
+            return True
+        except Exception as exc:
+            logger.warning("Failed to load BC reference from %s (%s); falling back to current weights", ckpt_path, exc)
+            self.set_bc_reference()
+            return False
+
+    def set_bc_aux_steps(self, steps: list[dict]) -> None:
+        """Register expert BC steps for auxiliary imitation regularization during PPO."""
+        self._bc_aux_steps = list(steps)
+
+    def _run_bc_aux_step(self) -> float:
+        """Apply one auxiliary BC regularization minibatch to prevent expert-habit drift."""
+        if self.bc_aux_coef <= 0.0 or not self._bc_aux_steps:
+            return 0.0
+        from types import SimpleNamespace
+        from scpt.training.bc_pretrain import bc_loss
+
+        n_avail = len(self._bc_aux_steps)
+        k = min(self.bc_aux_batch_size, n_avail)
+        chosen_idx = self._bc_aux_rng.choice(n_avail, size=k, replace=False)
+        bc_cfg_step = SimpleNamespace(
+            precision=self.precision,
+            spatial_label_sigma_cells=self.bc_aux_sigma_cells,
+        )
+
+        self.optimizer.zero_grad()
+        total_bc = 0.0
+        for idx in chosen_idx:
+            step = self._bc_aux_steps[int(idx)]
+            loss = bc_loss(self.policy, step, bc_cfg_step, encoder=self.encoder, use_spatial_smoothing=True)
+            scaled = (self.bc_aux_coef * loss) / float(k)
+            self.scaler.scale(scaled).backward()
+            total_bc += float(loss.detach().item())
+
+        self.scaler.unscale_(self.optimizer)
+        torch.nn.utils.clip_grad_norm_(self.policy.parameters(), max_norm=0.5)
+        if self.encoder is not None:
+            torch.nn.utils.clip_grad_norm_(self.encoder.parameters(), max_norm=0.5)
+        self.scaler.step(self.optimizer)
+        self.scaler.update()
+        return total_bc / float(k)
 
     # ------------------------------------------------------------------
     # Public API
@@ -1241,6 +1315,13 @@ class PPOEALTrainer:
                 early_stopped_kl = True
                 break
 
+        # ------------------------------------------------------------------
+        # Optional auxiliary BC anchor step (keeps expert habits from eroding)
+        # ------------------------------------------------------------------
+        bc_aux_loss = 0.0
+        if not is_warmup and self.bc_aux_coef > 0.0 and self._bc_aux_steps:
+            bc_aux_loss = self._run_bc_aux_step()
+
         self._update_count += 1
 
         # ------------------------------------------------------------------
@@ -1270,6 +1351,7 @@ class PPOEALTrainer:
             "value_loss": float(total_value_loss / denom),
             "entropy": float(total_entropy / denom),
             "kl_to_bc": float(total_kl_to_bc / denom),
+            "bc_aux_loss": float(bc_aux_loss),
             "approx_kl": float(total_approx_kl / denom),
             "clip_frac": float(total_clip_frac / denom),
             "epochs_run": int(epochs_run),

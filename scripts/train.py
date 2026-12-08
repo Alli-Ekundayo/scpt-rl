@@ -115,6 +115,8 @@ def save_checkpoint(
     cfg: SimpleNamespace,
     filename: str | None = None,
     extra: dict[str, Any] | None = None,
+    optimizer: torch.optim.Optimizer | None = None,
+    bc_ref_path: str | None = None,
 ) -> Path:
     """Save a checkpoint. Returns the path written."""
     ckpt_dir = run_dir / "checkpoints"
@@ -129,6 +131,10 @@ def save_checkpoint(
         "ema": dict(dual_updater._ema) if dual_updater is not None else {},
         "cfg": _ns_to_dict(cfg),
     }
+    if optimizer is not None:
+        payload["optimizer_state"] = optimizer.state_dict()
+    if bc_ref_path is not None:
+        payload["bc_ref_path"] = str(bc_ref_path)
     if extra:
         payload.update(extra)
     torch.save(payload, path)
@@ -142,8 +148,10 @@ def load_checkpoint(
     policy: torch.nn.Module,
     value_heads: torch.nn.Module,
     dual_updater,
+    optimizer: torch.optim.Optimizer | None = None,
+    out_meta: dict[str, Any] | None = None,
 ) -> int:
-    """Load weights from a checkpoint. Returns the outer_iter it was saved at."""
+    """Load weights (and optional optimizer state) from a checkpoint. Returns outer_iter."""
     try:
         ckpt = torch.load(path, map_location="cpu", weights_only=True)
     except Exception:
@@ -155,9 +163,20 @@ def load_checkpoint(
     policy.load_state_dict(ckpt["policy_state"])
     value_heads.load_state_dict(ckpt["value_heads_state"])
     for k, v in ckpt.get("lambdas", {}).items():
-        dual_updater._lambdas[k] = v
+        if k in dual_updater._lambdas:
+            dual_updater._lambdas[k] = v
     for k, v in ckpt.get("ema", {}).items():
-        dual_updater._ema[k] = v
+        if k in dual_updater._ema:
+            dual_updater._ema[k] = v
+    if optimizer is not None and "optimizer_state" in ckpt:
+        try:
+            optimizer.load_state_dict(ckpt["optimizer_state"])
+            logger.info("Restored optimizer state from %s", path)
+        except Exception as exc:
+            logger.warning("Could not restore optimizer state (%s); continuing with fresh optimizer", exc)
+    if out_meta is not None:
+        if "bc_ref_path" in ckpt:
+            out_meta["bc_ref_path"] = ckpt["bc_ref_path"]
     outer_iter = ckpt.get("outer_iter", 0)
     logger.info("Loaded checkpoint from %s (outer_iter=%d)", path, outer_iter)
     return outer_iter
@@ -184,6 +203,11 @@ def _build_bc_cfg(cfg: SimpleNamespace) -> SimpleNamespace:
         edge_io_band_mm=float(getattr(cfg.env, "edge_io_band_mm", 3.5)),
         enforce_hv_creepage=bool(getattr(cfg.env, "enforce_hv_creepage", False)),
         hv_creepage_mm=float(getattr(cfg.env, "hv_creepage_mm", 2.0)),
+        enforce_parent_rings=bool(getattr(cfg.env, "enforce_parent_rings", False)),
+        decap_ring_mm=float(getattr(cfg.env, "decap_ring_mm", 8.0)),
+        crystal_ring_mm=float(getattr(cfg.env, "crystal_ring_mm", 10.0)),
+        protection_ring_mm=float(getattr(cfg.env, "protection_ring_mm", 14.0)),
+        diff_pair_ring_mm=float(getattr(cfg.env, "diff_pair_ring_mm", 12.0)),
         d=cfg.model.d,
         pair_dim=cfg.model.pair_dim,
         epochs=getattr(cfg.bc, "epochs", 1),
@@ -340,6 +364,9 @@ def _run_heldout_eval(
     best_state: dict[str, Any],
     log_path: Path | None,
     use_wandb: bool,
+    optimizer: torch.optim.Optimizer | None = None,
+    bc_ref_path: str | None = None,
+    expert_route_cache: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     """Evaluate greedy policy on held-out boards in fp32, log metrics, and update best.pt."""
     if not eval_envs:
@@ -349,9 +376,13 @@ def _run_heldout_eval(
     # Default held-out greedy eval to true IEEE fp32 (no bf16 / no TF32 truncation)
     # so greedy argmax and best.pt selection are strictly reproducible.
     eval_precision = str(getattr(cfg, "eval_precision", "fp32"))
-    max_excess_ov_frac = float(
-        getattr(getattr(cfg, "eval", None), "max_excess_overlap_frac", 0.002)
-    )
+    eval_ns = getattr(cfg, "eval", None)
+    max_excess_ov_frac = float(getattr(eval_ns, "max_excess_overlap_frac", 0.002))
+    route_eval = bool(getattr(eval_ns, "route_eval", False))
+    route_iterations = int(getattr(eval_ns, "route_iterations", 2))
+    route_grid_scale = int(getattr(eval_ns, "route_grid_scale", 2))
+    route_wl_weight = float(getattr(eval_ns, "route_wl_weight", 0.30))
+    route_via_weight = float(getattr(eval_ns, "route_via_weight", 0.05))
     prev_tf32 = bool(getattr(cfg, "allow_tf32", True))
     if eval_precision == "fp32":
         configure_torch_backends(allow_tf32=False)
@@ -367,6 +398,12 @@ def _run_heldout_eval(
             n_episodes=1,
             precision=eval_precision,
             max_excess_overlap_frac=max_excess_ov_frac,
+            route_eval=route_eval,
+            route_iterations=route_iterations,
+            route_grid_scale=route_grid_scale,
+            expert_route_cache=expert_route_cache,
+            route_wl_weight=route_wl_weight,
+            route_via_weight=route_via_weight,
         )
     finally:
         if eval_precision == "fp32":
@@ -379,6 +416,8 @@ def _run_heldout_eval(
         save_checkpoint(
             run_dir, encoder, policy, value_heads, dual_updater, outer_iter, cfg,
             filename="best.pt",
+            optimizer=optimizer,
+            bc_ref_path=bc_ref_path,
             extra={
                 "best_score": score,
                 "best_iter": outer_iter,
@@ -391,6 +430,10 @@ def _run_heldout_eval(
         if summary["hpwl_ratio_gmean"] is not None
         else "n/a"
     )
+    route_str = ""
+    if summary.get("routed_wl_ratio_gmean") is not None:
+        via_s = f"{summary['routed_via_ratio_mean']:.2f}x" if summary.get("routed_via_ratio_mean") is not None else "n/a"
+        route_str = f"  routed_wl={summary['routed_wl_ratio_gmean']:.3f}x  vias={via_s}"
     ov_str = (
         f"{summary['mean_overlap_mm2']:.2f}mm²"
         if summary["mean_overlap_mm2"] is not None
@@ -399,12 +442,13 @@ def _run_heldout_eval(
     ex_ov_str = f"{summary.get('mean_excess_overlap_mm2', 0.0):.2f}mm²"
     gate_tag = "OK" if summary.get("overlap_compliant", False) else "OVERLAP-EXCEEDED"
     logger.info(
-        "[%05d] Held-out greedy (%d boards): score=%.4f [%s]  hpwl_gmean=%s  overlap=%s (excess=%s)  infeas=%.1f%%%s",
+        "[%05d] Held-out greedy (%d boards): score=%.4f [%s]  hpwl_gmean=%s%s  overlap=%s (excess=%s)  infeas=%.1f%%%s",
         outer_iter,
         summary["n_boards"],
         score,
         gate_tag,
         gmean_str,
+        route_str,
         ov_str,
         ex_ov_str,
         100.0 * summary["infeasible_rate"],
@@ -417,6 +461,9 @@ def _run_heldout_eval(
             "phase": "eval",
             "eval/heldout_score": score,
             "eval/heldout_hpwl_ratio_gmean": summary["hpwl_ratio_gmean"],
+            "eval/heldout_routed_wl_ratio_gmean": summary.get("routed_wl_ratio_gmean"),
+            "eval/heldout_routed_via_ratio_mean": summary.get("routed_via_ratio_mean"),
+            "eval/heldout_routed_completion_deficit": summary.get("routed_completion_deficit_mean"),
             "eval/heldout_overlap_mm2_mean": summary["mean_overlap_mm2"],
             "eval/heldout_excess_overlap_mm2_mean": summary.get("mean_excess_overlap_mm2"),
             "eval/heldout_overlap_compliant": bool(summary.get("overlap_compliant", False)),
@@ -430,6 +477,7 @@ def _run_heldout_eval(
                     "final_overlap_mm2": b["final_overlap_mm2"],
                     "excess_overlap_mm2": b.get("excess_overlap_mm2"),
                     "infeasible_rate": b["infeasible_rate"],
+                    "routing": b.get("routing"),
                 }
                 for b in summary["per_board"]
             },
@@ -447,6 +495,10 @@ def _run_heldout_eval(
                 "eval/heldout_overlap_compliant": float(bool(summary.get("overlap_compliant", False))),
                 "eval/heldout_infeasible_rate": summary["infeasible_rate"],
             }
+            if summary.get("routed_wl_ratio_gmean") is not None:
+                wb["eval/heldout_routed_wl_ratio_gmean"] = summary["routed_wl_ratio_gmean"]
+            if summary.get("routed_via_ratio_mean") is not None:
+                wb["eval/heldout_routed_via_ratio_mean"] = summary["routed_via_ratio_mean"]
             for b in summary["per_board"]:
                 bn = b["board_name"]
                 if b["hpwl_ratio"] is not None:
@@ -504,6 +556,7 @@ def run_ppo_phase(
     use_wandb: bool,
     log_path: Path | None = None,
     resume_from: str | None = None,
+    bc_ref_from: str | None = None,
 ) -> None:
     """PPO-EAL fine-tuning phase."""
     from scpt.agent.ppo_eal import PPOEALTrainer
@@ -531,6 +584,10 @@ def run_ppo_phase(
         constraint_critic_lr=getattr(cfg.ppo, "constraint_critic_lr", cfg.ppo.lr / 5.0),
         critic_warmup_iters=getattr(cfg.ppo, "critic_warmup_iters", 0),
         kl_coef=getattr(cfg.ppo, "kl_coef", 0.0),
+        bc_aux_coef=float(getattr(cfg.ppo, "bc_aux_coef", 0.0)),
+        bc_aux_batch_size=int(getattr(cfg.ppo, "bc_aux_batch_size", 8)),
+        bc_aux_sigma_cells=float(getattr(cfg.bc, "spatial_label_sigma_cells", 1.5)) if hasattr(cfg, "bc") else 1.5,
+        seed=int(getattr(cfg, "seed", 42)),
         normalize_loss_by_lambda=bool(getattr(cfg.ppo, "normalize_loss_by_lambda", False)),
         epochs=cfg.ppo.epochs,
         minibatch_size=cfg.ppo.minibatch_size,
@@ -545,14 +602,68 @@ def run_ppo_phase(
 
     trainer = PPOEALTrainer(policy, value_heads, ppo_cfg, encoder=encoder)
     start_iter = 0
+    resume_meta: dict[str, Any] = {}
+    bc_ref_path_str: str | None = None
 
     if resume_from:
-        start_iter = load_checkpoint(resume_from, encoder, policy, value_heads, trainer.dual_updater)
+        start_iter = load_checkpoint(
+            resume_from,
+            encoder,
+            policy,
+            value_heads,
+            trainer.dual_updater,
+            optimizer=trainer.optimizer,
+            out_meta=resume_meta,
+        )
         trainer._update_count = start_iter
 
+        # Locate the true iter-0 BC reference checkpoint so resuming never
+        # re-anchors KL to an intermediate PPO checkpoint.
+        candidate_refs = [
+            bc_ref_from,
+            resume_meta.get("bc_ref_path"),
+            str(Path(resume_from).parent / "iter_000000.pt"),
+            str(run_dir / "checkpoints" / "iter_000000.pt"),
+        ]
+        for cand in candidate_refs:
+            if cand and Path(cand).is_file():
+                bc_ref_path_str = str(Path(cand).resolve())
+                break
+    else:
+        iter0_path = save_checkpoint(
+            run_dir, encoder, policy, value_heads, trainer.dual_updater, 0, cfg,
+            optimizer=trainer.optimizer,
+        )
+        bc_ref_path_str = str(iter0_path.resolve())
+
     if ppo_cfg.kl_coef > 0.0:
-        trainer.set_bc_reference()
-        logger.info("Anchored KL-to-BC reference policy (kl_coef=%.4f)", ppo_cfg.kl_coef)
+        if resume_from and bc_ref_path_str and Path(bc_ref_path_str).is_file():
+            trainer.set_bc_reference_from_checkpoint(bc_ref_path_str)
+            logger.info(
+                "Anchored KL-to-BC reference from iter-0 checkpoint %s (kl_coef=%.4f)",
+                bc_ref_path_str, ppo_cfg.kl_coef,
+            )
+        else:
+            trainer.set_bc_reference()
+            logger.info("Anchored KL-to-BC reference policy (kl_coef=%.4f)", ppo_cfg.kl_coef)
+
+    # Optional auxiliary BC supervision pool (unaugmented, fast) to prevent BC drift during PPO.
+    if ppo_cfg.bc_aux_coef > 0.0 and hasattr(cfg, "bc") and getattr(cfg.bc, "board_paths", None):
+        try:
+            from scpt.training.bc_pretrain import BCDataset
+            aux_bc_cfg = _build_bc_cfg(cfg)
+            aux_bc_cfg.augment_d4 = False
+            aux_ds = BCDataset(board_paths=list(cfg.bc.board_paths), cfg=aux_bc_cfg)
+            aux_steps = aux_ds.all_steps()
+            if aux_steps:
+                trainer.set_bc_aux_steps(aux_steps)
+                logger.info(
+                    "Enabled auxiliary BC anchor during PPO (%d steps, bc_aux_coef=%.4f, batch=%d)",
+                    len(aux_steps), ppo_cfg.bc_aux_coef, ppo_cfg.bc_aux_batch_size,
+                )
+        except Exception as exc:
+            logger.warning("Could not build auxiliary BC anchor dataset (%s); continuing without it", exc)
+
     if ppo_cfg.critic_warmup_iters > start_iter:
         logger.info(
             "Critic warmup enabled for first %d outer iters (policy/encoder/dual frozen)",
@@ -573,16 +684,24 @@ def run_ppo_phase(
     )
     eval_envs = _build_envs(eval_board_paths, cfg) if eval_board_paths else []
 
+    # Cache deterministic expert routing baselines ONCE when eval.route_eval is enabled.
+    expert_route_cache: dict[str, dict[str, Any]] | None = None
+    if eval_envs and bool(getattr(getattr(cfg, "eval", None), "route_eval", False)):
+        from scpt.training.eval_utils import expert_routing_baselines
+        r_iters = int(getattr(cfg.eval, "route_iterations", 2))
+        r_scale = int(getattr(cfg.eval, "route_grid_scale", 2))
+        logger.info("Caching deterministic expert routing baselines for %d held-out board(s)…", len(eval_envs))
+        expert_route_cache = expert_routing_baselines(eval_envs, num_iterations=r_iters, grid_scale=r_scale)
+        logger.info("Cached expert routing baselines for %d/%d held-out boards", len(expert_route_cache), len(eval_envs))
+
     n_iters = cfg.ppo.n_outer_iters
     n_steps = cfg.ppo.n_steps_per_iter
     ckpt_interval = getattr(cfg.ppo, "checkpoint_interval", 100)
     eval_interval = getattr(cfg.ppo, "eval_interval", ckpt_interval)
     log_interval = getattr(cfg.ppo, "log_interval", 10)
 
-    # Save exact same-seed iter-0 (post-BC) checkpoint & evaluate held-out baseline.
+    # Evaluate held-out baseline at start_iter.
     best_state: dict[str, Any] = {"score": float("inf"), "iter": start_iter}
-    if not resume_from:
-        save_checkpoint(run_dir, encoder, policy, value_heads, trainer.dual_updater, 0, cfg)
     if eval_envs:
         _run_heldout_eval(
             policy=policy,
@@ -596,6 +715,9 @@ def run_ppo_phase(
             best_state=best_state,
             log_path=log_path,
             use_wandb=use_wandb,
+            optimizer=trainer.optimizer,
+            bc_ref_path=bc_ref_path_str,
+            expert_route_cache=expert_route_cache,
         )
 
     max_minutes = getattr(cfg.ppo, "max_runtime_minutes", None)
@@ -682,6 +804,7 @@ def run_ppo_phase(
                 "ppo/value_loss": diag.get("value_loss", float("nan")),
                 "ppo/entropy": diag.get("entropy", float("nan")),
                 "ppo/kl_to_bc": diag.get("kl_to_bc", 0.0),
+                "ppo/bc_aux_loss": diag.get("bc_aux_loss", 0.0),
                 "ppo/approx_kl": diag.get("approx_kl", 0.0),
                 "ppo/clip_frac": diag.get("clip_frac", 0.0),
                 "ppo/epochs_run": diag.get("epochs_run", cfg.ppo.epochs),
@@ -724,10 +847,17 @@ def run_ppo_phase(
                 best_state=best_state,
                 log_path=log_path,
                 use_wandb=use_wandb,
+                optimizer=trainer.optimizer,
+                bc_ref_path=bc_ref_path_str,
+                expert_route_cache=expert_route_cache,
             )
 
         if (outer_iter + 1) % ckpt_interval == 0:
-            save_checkpoint(run_dir, encoder, policy, value_heads, trainer.dual_updater, outer_iter + 1, cfg)
+            save_checkpoint(
+                run_dir, encoder, policy, value_heads, trainer.dual_updater, outer_iter + 1, cfg,
+                optimizer=trainer.optimizer,
+                bc_ref_path=bc_ref_path_str,
+            )
 
             # Log held-out BC eval loss at each checkpoint to track BC drift.
             if bc_drift_paths and log_path is not None:
@@ -770,9 +900,16 @@ def run_ppo_phase(
             best_state=best_state,
             log_path=log_path,
             use_wandb=use_wandb,
+            optimizer=trainer.optimizer,
+            bc_ref_path=bc_ref_path_str,
+            expert_route_cache=expert_route_cache,
         )
 
-    final_path = save_checkpoint(run_dir, encoder, policy, value_heads, trainer.dual_updater, last_iter, cfg)
+    final_path = save_checkpoint(
+        run_dir, encoder, policy, value_heads, trainer.dual_updater, last_iter, cfg,
+        optimizer=trainer.optimizer,
+        bc_ref_path=bc_ref_path_str,
+    )
     try:
         shutil.copyfile(final_path, final_path.parent / "latest.pt")
     except OSError as e:
@@ -849,6 +986,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--config", required=True, help="Path to YAML config file")
     parser.add_argument("--run-dir", default="runs/scpt-rl", help="Directory for logs + checkpoints")
     parser.add_argument("--resume", default=None, help="Path to checkpoint to resume from")
+    parser.add_argument("--bc-ref", default=None, help="Optional iter-0 BC checkpoint for KL anchoring on --resume")
     parser.add_argument("--seed", type=int, default=None, help="Random seed (overrides config)")
     parser.add_argument(
         "--precision", default=None, choices=["auto", "bf16", "fp16", "fp32"],
@@ -923,7 +1061,10 @@ def main(argv: list[str] | None = None) -> None:
 
     if not args.bc_only:
         logger.info("=== Phase 2: PPO-EAL fine-tuning ===")
-        run_ppo_phase(encoder, policy, value_heads, cfg, run_dir, use_wandb, log_path=log_path, resume_from=args.resume)
+        run_ppo_phase(
+            encoder, policy, value_heads, cfg, run_dir, use_wandb,
+            log_path=log_path, resume_from=args.resume, bc_ref_from=args.bc_ref,
+        )
 
     if use_wandb:
         try:

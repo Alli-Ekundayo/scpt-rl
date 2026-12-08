@@ -107,7 +107,14 @@ env:
   edge_io_band_mm: 3.5              # perimeter band width (mm) for unlocked edge parts
   enforce_hv_creepage: true         # per-pair HV-LV creepage & elevated netclass clearance
   hv_creepage_mm: 2.0               # HV-LV creepage distance (mm)
-  tier2_shaping_weight: 0.15        # gentle Tier-2 shaping for crystal & bulk-cap proximity
+  # v6 parent-anchored proximity ring masks (hard-mask decaps/crystals/protection/diff-pairs)
+  enforce_parent_rings: true        # 1x ring -> 2x ring -> unringed guaranteed-feasible fallback
+  decap_radius_mm: 2.0              # tight decap target radius (mm) matching real PCB practice
+  decap_ring_mm: 8.0                # hard ring around parent IC power pin(s)
+  crystal_ring_mm: 10.0             # hard ring around parent IC clock pin(s)
+  protection_ring_mm: 14.0          # hard ring around protected connector pin(s)
+  diff_pair_ring_mm: 12.0           # hard ring around paired differential-pair passive
+  tier2_shaping_weight: 0.15        # gentle Tier-2 shaping for crystal, bulk-cap & diff-pair symmetry
 
 # ── Model ─────────────────────────────────────────────────────────────────
 model:
@@ -216,6 +223,11 @@ eval:
   # 18 repo- & family-disjoint held-out boards (3–177 placeable parts) for periodic fp32 greedy eval
   # and saving checkpoints/best.pt. ciaa_acc & boatcontrol remain untouched for final test.
   max_excess_overlap_frac: 0.002 # hard gate: compliant layouts strictly beat excess-overlap checkpoints
+  route_eval: true               # include deterministic pcb_router WL/vias/completion in selection_score
+  route_iterations: 2            # router rip-up iterations during held-out eval
+  route_grid_scale: 2            # router grid scale during held-out eval
+  route_wl_weight: 0.30          # blend 70% HPWL gmean + 30% routed WL gmean (+ via/completion penalties)
+  route_via_weight: 0.05
   board_paths:
     - dataset/base_raw/voltage_datalogger_adc2.kicad_pcb
     - dataset/base_raw/tc_logger_max232.kicad_pcb
@@ -253,7 +265,9 @@ ppo:
   critic_lr: 3.0e-4           # reward critic LR
   constraint_critic_lr: 1.0e-4 # constraint critic LR
   critic_warmup_iters: 12     # critic-only warmup iterations before policy updates
-  kl_coef: 0.02               # KL(pi || pi_BC) anchor weight (not inflated by λ)
+  kl_coef: 0.08               # stronger KL(pi || pi_BC_iter0) anchor so BC habits don't erode
+  bc_aux_coef: 0.05           # auxiliary BC imitation step per PPO iter (prevents BC drift > uniform)
+  bc_aux_batch_size: 8        # unaugmented expert steps per auxiliary BC anchor step
   normalize_loss_by_lambda: false # keep true 1 : λ weighting without shrinking reward gradients
   epochs: 3                   # PPO epochs per outer iteration (early-stopped by target_kl)
   minibatch_size: 64          # mini-batch size within each PPO epoch
@@ -272,9 +286,9 @@ ppo:
 
   constraint_budgets:
     c_clearance: 0.001
-    c_decap: 0.09
-    c_protection: 0.29
-    c_domain_sep: 0.35
+    c_decap: 0.04
+    c_protection: 0.07
+    c_domain_sep: 0.18
 
   dual_alpha:
     c_clearance: 1.0
@@ -285,6 +299,6 @@ ppo:
   dual_max_lambda: 15.0       # generous cap without normalizing away reward updates
 
   # Checkpointing, held-out eval + logging
-  eval_interval: 50
+  eval_interval: 100
   checkpoint_interval: 100
   log_interval: 10

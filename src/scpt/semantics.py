@@ -63,6 +63,9 @@ _REF_PREFIX_RE = re.compile(r"^([A-Za-z]+)")
 _AGND_RE = re.compile(r"(?i)(^|[/_\-])(agnd|avss|gnda|vssa|gnd_a|gnd_ana|analog_gnd)($|[/_\-])")
 _PGND_RE = re.compile(r"(?i)(^|[/_\-])(pgnd|gndp|gnd_p|gnd_pwr|pwr_gnd|power_gnd)($|[/_\-])")
 _DGND_RE = re.compile(r"(?i)(^|[/_\-])(dgnd|dvss|gndd|vssd|gnd_d|gnd_dig|digital_gnd)($|[/_\-])")
+_POWER_RAIL_RE = re.compile(
+    r"(?i)(^|[/_\-])(p\d+v\d*|vcc|vdd|avdd|dvdd|vbus|vbat|vin|vsys|vref|3v3|5v|5v0|1v8|2v5|12v|24v|28v|\+\d+v\d*)($|[/_\-])"
+)
 
 _HIGH_SPEED_NET_RE = re.compile(
     r"(?i)(^|[/_\-])(clk|sclk|mclk|pclk|bclk|lrclk|xtal|osc|usb|d\+|d\-|dp|dm|eth|rmii|rgmii|mdio|"
@@ -227,6 +230,7 @@ class DesignSemantics:
     bulk_cap_links: list[BulkCapLink] = field(default_factory=list)
     protection_links: list[ProtectionLink] = field(default_factory=list)
     crystal_links: list[CrystalLink] = field(default_factory=list)
+    diff_pair_links: list[tuple[int, int]] = field(default_factory=list)
     # Parent -> ordered children for parent-first placement scheduling
     parent_to_children: dict[int, list[int]] = field(default_factory=dict)
 
@@ -396,6 +400,9 @@ def annotate_design_semantics(design: dict[str, Any]) -> DesignSemantics:
             role = "ground"
         elif role == "ground":
             gnd_dom = "gnd"
+
+        if gnd_dom == "none" and role != "power" and _POWER_RAIL_RE.search(name):
+            role = "power"
 
         is_power = role == "power"
         is_hs = bool(net.get("diff_pair_id")) or bool(_HIGH_SPEED_NET_RE.search(name)) or (
@@ -599,7 +606,31 @@ def annotate_design_semantics(design: dict[str, Any]) -> DesignSemantics:
     crystal_links: list[CrystalLink] = []
     parent_to_children: dict[int, list[int]] = {}
 
-    # Decaps -> nearest IC power pad on same power rail
+    # Decaps -> IC power pads on same power rail.
+    # Distribute decaps across all ICs on the same rail proportional to each
+    # IC's power-pin count on that rail (netlist-only, deterministic) so multi-IC
+    # boards place each IC's own decaps right after that IC instead of dumping
+    # every rail decap onto the single largest IC before other ICs are placed.
+    rail_decap_slot: dict[int, int] = {}
+    rail_ic_slots: dict[int, list[int]] = {}
+    for ni, ic_pads in ic_power_pads_by_net.items():
+        # Order ICs by total pad count desc (ties by comp_idx), repeated per power pin on this rail.
+        counts_by_ic: dict[int, int] = {}
+        for ci, _ in ic_pads:
+            counts_by_ic[ci] = counts_by_ic.get(ci, 0) + 1
+        ordered_ics = sorted(
+            counts_by_ic.keys(),
+            key=lambda idx: (-len(components[idx].get("footprint", {}).get("pads", [])), idx),
+        )
+        # Round-robin across ICs up to each IC's power-pin count on this rail.
+        slots: list[int] = []
+        max_pins = max(counts_by_ic.values()) if counts_by_ic else 0
+        for layer in range(max_pins):
+            for ci in ordered_ics:
+                if counts_by_ic[ci] > layer:
+                    slots.append(ci)
+        rail_ic_slots[ni] = slots or ordered_ics
+
     for cs in comp_sems:
         if cs.role == "decap":
             for ni in comp_to_net_indices[cs.comp_idx]:
@@ -616,12 +647,11 @@ def annotate_design_semantics(design: dict[str, Any]) -> DesignSemantics:
                             parent_power_pads=tuple(ic_pads),
                         )
                     )
-                    # Attach to the largest/primary IC on this rail for placement ordering
-                    primary_ic = max(
-                        parent_ics,
-                        key=lambda idx: len(components[idx].get("footprint", {}).get("pads", [])),
-                    )
-                    parent_to_children.setdefault(primary_ic, []).append(cs.comp_idx)
+                    slots = rail_ic_slots.get(ni) or list(parent_ics)
+                    slot_idx = rail_decap_slot.get(ni, 0)
+                    assigned_ic = slots[slot_idx % len(slots)]
+                    rail_decap_slot[ni] = slot_idx + 1
+                    parent_to_children.setdefault(assigned_ic, []).append(cs.comp_idx)
                     break
 
         elif cs.role == "bulk_cap":
@@ -645,42 +675,75 @@ def annotate_design_semantics(design: dict[str, Any]) -> DesignSemantics:
                     break
 
         elif cs.role in ("esd_tvs", "fuse"):
-            # Match to connector sharing a non-ground net
+            # Match to connector sharing a non-ground net.
+            # For ESD arrays (which also have a VCC supply bias pin), prefer
+            # signal-net connector links over high-fanout global power rails so
+            # an Ethernet/USB ESD array isn't spuriously linked to an unrelated
+            # 3.3V pin header across the board.
             linked = False
-            for ni in comp_to_net_indices[cs.comp_idx]:
-                if net_sems[ni].role == "ground":
-                    continue
-                net_pads = [
-                    r for r in (_resolve_pad_ref(pr) for pr in nets[ni].get("pads", []))
-                    if r is not None
-                ]
-                conn_pads = [
-                    (ci, pi) for ci, pi in net_pads if comp_sems[ci].role == "connector"
-                ]
-                if not conn_pads:
-                    continue
-                downstream_ics = tuple(
-                    sorted(
-                        {
-                            ci
-                            for ci, _ in net_pads
-                            if comp_sems[ci].role in ("ic", "regulator", "rf_module")
-                        }
+            positions_raw = design.get("placement", {}).get("positions", [])
+            cand_nets = [ni for ni in comp_to_net_indices[cs.comp_idx] if net_sems[ni].role != "ground"]
+            sig_cands = [ni for ni in cand_nets if not net_sems[ni].is_power_rail]
+            pwr_cands = [ni for ni in cand_nets if net_sems[ni].is_power_rail]
+
+            def _pick_connector(conn_pads_list: list[tuple[int, int]]) -> tuple[int, int]:
+                if len(conn_pads_list) == 1:
+                    return conn_pads_list[0]
+                p_self = positions_raw[cs.comp_idx] if cs.comp_idx < len(positions_raw) else None
+                if p_self is not None:
+                    sx, sy = float(p_self["position"][0]), float(p_self["position"][1])
+                    def _dist(item: tuple[int, int]) -> tuple[float, int]:
+                        ci_ = item[0]
+                        pc = positions_raw[ci_] if ci_ < len(positions_raw) else None
+                        if pc is not None:
+                            return (math.hypot(float(pc["position"][0]) - sx, float(pc["position"][1]) - sy), ci_)
+                        return (float("inf"), ci_)
+                    return min(conn_pads_list, key=_dist)
+                return min(conn_pads_list, key=lambda item: (0 if comp_sems[item[0]].is_edge_part else 1, item[0]))
+
+            sig_linked_any = False
+            for pass_nets in (sig_cands, pwr_cands):
+                # If an ESD array already matched signal connector pins, skip
+                # board-wide power rails (e.g. its P3V3 VCC bias pin).
+                if pass_nets is pwr_cands and cs.role == "esd_tvs" and sig_linked_any:
+                    break
+                for ni in pass_nets:
+                    net_pads = [
+                        r for r in (_resolve_pad_ref(pr) for pr in nets[ni].get("pads", []))
+                        if r is not None
+                    ]
+                    # Skip high-fanout board-wide rails (> 10 pads) for ESD arrays.
+                    if cs.role == "esd_tvs" and len(net_pads) > 10:
+                        continue
+                    conn_pads = [
+                        (ci, pi) for ci, pi in net_pads if comp_sems[ci].role == "connector"
+                    ]
+                    if not conn_pads:
+                        continue
+                    downstream_ics = tuple(
+                        sorted(
+                            {
+                                ci
+                                for ci, _ in net_pads
+                                if comp_sems[ci].role in ("ic", "regulator", "rf_module")
+                            }
+                        )
                     )
-                )
-                conn_idx, conn_pad_idx = conn_pads[0]
-                protection_links.append(
-                    ProtectionLink(
-                        prot_idx=cs.comp_idx,
-                        connector_idx=conn_idx,
-                        net_idx=ni,
-                        connector_pad_idx=conn_pad_idx,
-                        downstream_ic_indices=downstream_ics,
+                    conn_idx, conn_pad_idx = _pick_connector(conn_pads)
+                    protection_links.append(
+                        ProtectionLink(
+                            prot_idx=cs.comp_idx,
+                            connector_idx=conn_idx,
+                            net_idx=ni,
+                            connector_pad_idx=conn_pad_idx,
+                            downstream_ic_indices=downstream_ics,
+                        )
                     )
-                )
-                if not linked:
-                    parent_to_children.setdefault(conn_idx, []).append(cs.comp_idx)
-                    linked = True
+                    if not net_sems[ni].is_power_rail:
+                        sig_linked_any = True
+                    if not linked:
+                        parent_to_children.setdefault(conn_idx, []).append(cs.comp_idx)
+                        linked = True
 
         elif cs.role == "crystal":
             ic_pad_hits: dict[int, list[int]] = {}
@@ -705,6 +768,42 @@ def annotate_design_semantics(design: dict[str, Any]) -> DesignSemantics:
                 )
                 parent_to_children.setdefault(parent_ic, []).append(cs.comp_idx)
 
+    # 5. Diff-pair matched passive/protection partners (schedule consecutively)
+    diff_pair_links: list[tuple[int, int]] = []
+    net_by_name = {n.get("name", ""): n for n in nets if n.get("name")}
+    seen_dp_nets: set[tuple[str, str]] = set()
+    seen_dp_comps: set[tuple[int, int]] = set()
+    for net in nets:
+        nm = net.get("name", "")
+        partner = net.get("diff_pair_id")
+        if not partner or partner not in net_by_name:
+            continue
+        key = tuple(sorted((nm, partner)))
+        if key in seen_dp_nets:
+            continue
+        seen_dp_nets.add(key)
+        comps_a = {
+            r[0]
+            for r in (_resolve_pad_ref(pr) for pr in net.get("pads", []))
+            if r is not None
+            and comp_sems[r[0]].role in ("passive", "esd_tvs", "fuse", "inductor")
+        }
+        comps_b = {
+            r[0]
+            for r in (_resolve_pad_ref(pr) for pr in net_by_name[partner].get("pads", []))
+            if r is not None
+            and comp_sems[r[0]].role in ("passive", "esd_tvs", "fuse", "inductor")
+        }
+        only_a = sorted(comps_a - comps_b)
+        only_b = sorted(comps_b - comps_a)
+        for ca, cb in zip(only_a, only_b):
+            if comp_sems[ca].role == comp_sems[cb].role:
+                pair = (min(ca, cb), max(ca, cb))
+                if pair not in seen_dp_comps:
+                    seen_dp_comps.add(pair)
+                    diff_pair_links.append(pair)
+                    parent_to_children.setdefault(pair[0], []).append(pair[1])
+
     # Deduplicate children lists deterministically
     for pid in list(parent_to_children):
         seen: set[int] = set()
@@ -723,6 +822,7 @@ def annotate_design_semantics(design: dict[str, Any]) -> DesignSemantics:
         bulk_cap_links=bulk_cap_links,
         protection_links=protection_links,
         crystal_links=crystal_links,
+        diff_pair_links=diff_pair_links,
         parent_to_children=parent_to_children,
     )
 

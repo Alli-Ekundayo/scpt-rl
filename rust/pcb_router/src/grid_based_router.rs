@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use crate::board_grid::BoardGrid;
 use crate::global_param::GlobalParam;
 use crate::grid_netclass::GridNetclass;
@@ -202,8 +202,8 @@ impl GridBasedRouter {
             }
         }
 
-        // Build grid nets from DB pads grouped by net
-        let mut net_to_pins: HashMap<i32, Vec<_>> = HashMap::new();
+        // Build grid nets from DB pads grouped by net (BTreeMap ensures deterministic order).
+        let mut net_to_pins: BTreeMap<i32, Vec<_>> = BTreeMap::new();
         for pad in &db.pads {
             if pad.net_id > 0 {
                 net_to_pins.entry(pad.net_id).or_default().push(pad);
@@ -261,6 +261,21 @@ impl GridBasedRouter {
                 self.grid_nets.push(route);
             }
         }
+
+        // Deterministic routing order: fewer-pin & shorter-HPWL nets first,
+        // tie-broken by net_id so repeated calls are bit-for-bit identical.
+        self.grid_nets.sort_by_key(|r| {
+            let (mut x0, mut x1) = (i32::MAX, i32::MIN);
+            let (mut y0, mut y1) = (i32::MAX, i32::MIN);
+            for p in &r.grid_pins {
+                x0 = x0.min(p.pin_center.x);
+                x1 = x1.max(p.pin_center.x);
+                y0 = y0.min(p.pin_center.y);
+                y1 = y1.max(p.pin_center.y);
+            }
+            let hpwl = (x1 - x0).saturating_add(y1 - y0);
+            (r.grid_pins.len(), hpwl, r.net_id)
+        });
     }
 
     // ── Main routing loop ─────────────────────────────────────────────────────
@@ -299,7 +314,13 @@ impl GridBasedRouter {
 
     fn overall_route_cost(&self) -> f64 {
         self.grid_nets.iter().map(|r| {
-            r.routed_wirelength(self.params.grid_factor)
+            let expected = r.grid_pins.len().saturating_sub(1);
+            let routed = r.grid_paths.iter().filter(|p| !p.segments.is_empty()).count();
+            let unrouted = expected.saturating_sub(routed);
+            // Strongly penalize unrouted connections so partial solutions
+            // never beat complete solutions by having zero wirelength.
+            (unrouted as f64) * 1.0e6
+                + r.routed_wirelength(self.params.grid_factor)
                 + r.routed_num_vias() as f64 * self.params.via_insertion_cost
         }).sum()
     }

@@ -37,7 +37,7 @@ class RuleConfig:
     edge_clearance_mm: float = 0.5
     edge_io_margin_mm: float = 3.0
     hv_creepage_mm: float = 2.0
-    decap_radius_mm: float = 3.0
+    decap_radius_mm: float = 2.0
     bulk_cap_radius_mm: float = 8.0
     protection_radius_mm: float = 5.0
     crystal_radius_mm: float = 5.0
@@ -487,15 +487,18 @@ def evaluate_board_rules(
         seen_dp.add(key)
         dp_asym_mm.append(abs(net_hpwl[nm] - net_hpwl[partner]))
 
-    # --- 11. Orientation axis consistency within functional clusters ---
+    # --- 11. Orientation axis consistency among same-role passives within clusters ---
+    # Comparing a 64-pin QFP IC at 0° to a 0402 resistor at 90° is meaningless;
+    # only check axis alignment across 2-pin passives of the same role in a cluster.
     clusters = functional_clusters(design) if components else []
-    by_cluster: dict[int, list[int]] = {}
+    passive_orient_roles = {"passive", "decap", "inductor", "esd_tvs", "fuse"}
+    by_cluster_role: dict[tuple[int, str], list[int]] = {}
     for i in placed_indices:
-        if i < len(clusters):
-            by_cluster.setdefault(clusters[i], []).append(i)
+        if i < len(clusters) and sem.components[i].role in passive_orient_roles:
+            by_cluster_role.setdefault((clusters[i], sem.components[i].role), []).append(i)
     orient_mismatches = 0
     orient_checked = 0
-    for members in by_cluster.values():
+    for members in by_cluster_role.values():
         if len(members) < 2:
             continue
         # Horizontal (0/180) vs Vertical (90/270) axis
@@ -629,6 +632,8 @@ def step_domain_costs(
             "c_crystal_active": 0.0,
             "c_edge_io": 0.0,
             "c_edge_io_active": 0.0,
+            "c_diff_pair": 0.0,
+            "c_diff_pair_active": 0.0,
             "c_thermal": 0.0,
             "c_thermal_active": 0.0,
         }
@@ -803,6 +808,46 @@ def step_domain_costs(
         c_edge_io = max(0.0, d_edge - rcfg.edge_io_margin_mm) / board_diag
         c_edge_io_active = 1.0
 
+    c_diff_pair = 0.0
+    c_diff_pair_active = 0.0
+    nets_all = design.get("nets", [])
+    if nets_all:
+        # Check whether active_idx participates in any differential pair net
+        # whose partner net already has >= 2 placed pads.
+        dp_asyms: list[float] = []
+        net_by_name_local: dict[str, dict[str, Any]] | None = None
+        for net in nets_all:
+            partner_name = net.get("diff_pair_id")
+            if not partner_name:
+                continue
+            pads_a = net.get("pads", [])
+            if not any(isinstance(pr, (list, tuple)) and len(pr) >= 2 and int(pr[0]) == active_idx for pr in pads_a):
+                continue
+            if net_by_name_local is None:
+                net_by_name_local = {n.get("name", ""): n for n in nets_all if n.get("name")}
+            partner_net = net_by_name_local.get(partner_name)
+            if partner_net is None:
+                continue
+            pts_a = [
+                _pad_world_xy(components[int(pr[0])], int(pr[1]), positions[int(pr[0])])
+                for pr in pads_a
+                if isinstance(pr, (list, tuple)) and len(pr) >= 2
+                and 0 <= int(pr[0]) < len(positions) and positions[int(pr[0])] is not None
+            ]
+            pts_b = [
+                _pad_world_xy(components[int(pr[0])], int(pr[1]), positions[int(pr[0])])
+                for pr in partner_net.get("pads", [])
+                if isinstance(pr, (list, tuple)) and len(pr) >= 2
+                and 0 <= int(pr[0]) < len(positions) and positions[int(pr[0])] is not None
+            ]
+            if len(pts_a) >= 2 and len(pts_b) >= 2:
+                ha = (max(p[0] for p in pts_a) - min(p[0] for p in pts_a)) + (max(p[1] for p in pts_a) - min(p[1] for p in pts_a))
+                hb = (max(p[0] for p in pts_b) - min(p[0] for p in pts_b)) + (max(p[1] for p in pts_b) - min(p[1] for p in pts_b))
+                dp_asyms.append(abs(ha - hb) / board_diag)
+        if dp_asyms:
+            c_diff_pair = sum(dp_asyms) / len(dp_asyms)
+            c_diff_pair_active = 1.0
+
     c_thermal = 0.0
     c_thermal_active = 0.0
     is_hot = (
@@ -841,6 +886,8 @@ def step_domain_costs(
         "c_crystal_active": c_crystal_active,
         "c_edge_io": c_edge_io,
         "c_edge_io_active": c_edge_io_active,
+        "c_diff_pair": c_diff_pair,
+        "c_diff_pair_active": c_diff_pair_active,
         "c_thermal": c_thermal,
         "c_thermal_active": c_thermal_active,
     }

@@ -36,6 +36,12 @@ env:
   edge_io_band_mm: 3.5
   enforce_hv_creepage: true
   hv_creepage_mm: 2.0
+  enforce_parent_rings: true
+  decap_radius_mm: 2.0
+  decap_ring_mm: 8.0
+  crystal_ring_mm: 10.0
+  protection_ring_mm: 14.0
+  diff_pair_ring_mm: 12.0
   tier2_shaping_weight: 0.15
 
 model:
@@ -61,6 +67,11 @@ bc:
 
 eval:
   max_excess_overlap_frac: 0.002
+  route_eval: true
+  route_iterations: 2
+  route_grid_scale: 2
+  route_wl_weight: 0.30
+  route_via_weight: 0.05
   board_paths:
     - dataset/base_raw/tc_logger_max232.kicad_pcb
 
@@ -76,6 +87,9 @@ ppo:
   gamma: 0.99
   gae_lambda: 0.95
   lr: 2.0e-4
+  kl_coef: 0.08
+  bc_aux_coef: 0.05
+  bc_aux_batch_size: 4
   normalize_loss_by_lambda: false
   epochs: 2
   minibatch_size: 8
@@ -91,9 +105,9 @@ ppo:
 
   constraint_budgets:
     c_clearance: 0.001
-    c_decap: 0.09
-    c_protection: 0.29
-    c_domain_sep: 0.35
+    c_decap: 0.04
+    c_protection: 0.07
+    c_domain_sep: 0.18
 
   dual_alpha:
     c_clearance: 1.0

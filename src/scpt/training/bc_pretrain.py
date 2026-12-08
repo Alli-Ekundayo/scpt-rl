@@ -294,6 +294,11 @@ class BCDataset:
             if bool(getattr(self.cfg, "enforce_hv_creepage", False))
             else 0.0
         )
+        enforce_parent_rings = bool(getattr(self.cfg, "enforce_parent_rings", False))
+        decap_ring_mm = float(getattr(self.cfg, "decap_ring_mm", 8.0))
+        crystal_ring_mm = float(getattr(self.cfg, "crystal_ring_mm", 10.0))
+        protection_ring_mm = float(getattr(self.cfg, "protection_ring_mm", 14.0))
+        diff_pair_ring_mm = float(getattr(self.cfg, "diff_pair_ring_mm", 12.0))
         n_skipped = 0
         n_unmasked_expert = 0
         edge_index = build_graph_edges(design)
@@ -364,6 +369,11 @@ class BCDataset:
                         enforce_edge_parts=enforce_edge_parts,
                         edge_io_band_mm=edge_io_band_mm,
                         hv_creepage_mm=hv_creepage_mm,
+                        enforce_parent_rings=enforce_parent_rings,
+                        decap_ring_mm=decap_ring_mm,
+                        crystal_ring_mm=crystal_ring_mm,
+                        protection_ring_mm=protection_ring_mm,
+                        diff_pair_ring_mm=diff_pair_ring_mm,
                     )
                 )
             except Exception as exc:

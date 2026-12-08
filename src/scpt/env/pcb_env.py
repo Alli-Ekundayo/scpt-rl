@@ -120,7 +120,7 @@ class EnvConfig:
     w_decap: float = 1.0
     w_therm: float = 1.0
     w_sym: float = 1.0
-    decap_radius_mm: float = 3.0
+    decap_radius_mm: float = 2.0
     bulk_cap_radius_mm: float = 8.0
     protection_radius_mm: float = 5.0
     crystal_radius_mm: float = 5.0
@@ -148,10 +148,19 @@ class EnvConfig:
     # Enforce per-pair HV-LV creepage & elevated netclass clearances in the mask.
     enforce_hv_creepage: bool = False
     hv_creepage_mm: float = 2.0
-    # Gentle reward shaping for secondary soft rules (crystal, bulk cap) in r_tier2.
+    # v6 parent-anchored proximity ring masks (hard-mask decaps near parent IC
+    # power pins, crystals near IC clock pins, protection parts near connectors,
+    # and diff-pair partner passives near their partner, with 2x -> unringed fallback).
+    enforce_parent_rings: bool = False
+    decap_ring_mm: float = 8.0
+    crystal_ring_mm: float = 10.0
+    protection_ring_mm: float = 14.0
+    diff_pair_ring_mm: float = 12.0
+    # Gentle reward shaping for secondary soft rules (crystal, bulk cap, diff pair) in r_tier2.
     tier2_shaping_weight: float = 0.0
     tier2_w_crystal: float = 1.0
     tier2_w_bulk_cap: float = 0.5
+    tier2_w_diff_pair: float = 1.0
     tier2_w_thermal: float = 0.0
 
 
@@ -169,7 +178,7 @@ def env_config_from_ns(env_ns: Any) -> EnvConfig:
         expert_cut_cost=float(getattr(env_ns, "expert_cut_cost", 1.0)),
         infeasible_penalty=float(getattr(env_ns, "infeasible_penalty", 15.0)),
         spread_shaping_weight=float(getattr(env_ns, "spread_shaping_weight", 0.1)),
-        decap_radius_mm=float(getattr(env_ns, "decap_radius_mm", 3.0)),
+        decap_radius_mm=float(getattr(env_ns, "decap_radius_mm", 2.0)),
         bulk_cap_radius_mm=float(getattr(env_ns, "bulk_cap_radius_mm", 8.0)),
         protection_radius_mm=float(getattr(env_ns, "protection_radius_mm", 5.0)),
         crystal_radius_mm=float(getattr(env_ns, "crystal_radius_mm", 5.0)),
@@ -181,9 +190,15 @@ def env_config_from_ns(env_ns: Any) -> EnvConfig:
         edge_io_band_mm=float(getattr(env_ns, "edge_io_band_mm", 3.5)),
         enforce_hv_creepage=bool(getattr(env_ns, "enforce_hv_creepage", False)),
         hv_creepage_mm=float(getattr(env_ns, "hv_creepage_mm", 2.0)),
+        enforce_parent_rings=bool(getattr(env_ns, "enforce_parent_rings", False)),
+        decap_ring_mm=float(getattr(env_ns, "decap_ring_mm", 8.0)),
+        crystal_ring_mm=float(getattr(env_ns, "crystal_ring_mm", 10.0)),
+        protection_ring_mm=float(getattr(env_ns, "protection_ring_mm", 14.0)),
+        diff_pair_ring_mm=float(getattr(env_ns, "diff_pair_ring_mm", 12.0)),
         tier2_shaping_weight=float(getattr(env_ns, "tier2_shaping_weight", 0.0)),
         tier2_w_crystal=float(getattr(env_ns, "tier2_w_crystal", 1.0)),
         tier2_w_bulk_cap=float(getattr(env_ns, "tier2_w_bulk_cap", 0.5)),
+        tier2_w_diff_pair=float(getattr(env_ns, "tier2_w_diff_pair", 1.0)),
         tier2_w_thermal=float(getattr(env_ns, "tier2_w_thermal", 0.0)),
     )
 
@@ -237,7 +252,12 @@ def resolve_placement_schedule(
             if i in locked_set or i >= len(comps):
                 continue
             bx0, by0, bx1, by1 = _get_component_local_aabb(comps[i], 0.0, 0.5)
-            if (bx1 - bx0) * (by1 - by0) > 0.15 * board_area:
+            is_large_mech = (
+                i < len(semantics.components)
+                and semantics.components[i].role in ("connector", "display")
+                and (bx1 - bx0) * (by1 - by0) > 0.03 * board_area
+            )
+            if (bx1 - bx0) * (by1 - by0) > 0.08 * board_area or is_large_mech:
                 priority_macros.add(i)
         active = parent_first_placement_order(
             base_order,
@@ -443,6 +463,81 @@ def _get_component_half_extents(
     return half_w, half_h
 
 
+def _pad_world_xy_env(comp: dict, pad_idx: int, pos: dict) -> tuple[float, float]:
+    px, py = float(pos["position"][0]), float(pos["position"][1])
+    rot = float(pos.get("rotation_deg", 0.0))
+    pads = comp.get("footprint", {}).get("pads", [])
+    if 0 <= pad_idx < len(pads):
+        lp = pads[pad_idx].get("local_pos", (0.0, 0.0))
+        rx, ry = _rotate_xy(float(lp[0]), float(lp[1]), rot)
+        return px + rx, py + ry
+    return px, py
+
+
+def _parent_ring_anchors(
+    design: dict,
+    active_comp_idx: int,
+    semantics: DesignSemantics | None,
+    *,
+    decap_ring_mm: float = 8.0,
+    crystal_ring_mm: float = 10.0,
+    protection_ring_mm: float = 14.0,
+    diff_pair_ring_mm: float = 12.0,
+) -> tuple[list[tuple[float, float]], float] | None:
+    """Return ``(anchor_world_xy_list, ring_radius_mm)`` for parent-anchored parts."""
+    if semantics is None or active_comp_idx >= len(semantics.components):
+        return None
+    components = design.get("components", [])
+    positions = design.get("placement", {}).get("positions", [])
+    cs = semantics.components[active_comp_idx]
+
+    if cs.role == "decap" and decap_ring_mm > 0.0:
+        anchors: list[tuple[float, float]] = []
+        for link in semantics.decap_links:
+            if link.cap_idx != active_comp_idx:
+                continue
+            for ic_idx, ic_pad_idx in link.parent_power_pads:
+                if ic_idx < len(positions) and positions[ic_idx] is not None:
+                    anchors.append(_pad_world_xy_env(components[ic_idx], ic_pad_idx, positions[ic_idx]))
+        if anchors:
+            return anchors, float(decap_ring_mm)
+
+    if cs.role == "crystal" and crystal_ring_mm > 0.0:
+        anchors = []
+        for link in semantics.crystal_links:
+            if link.crystal_idx != active_comp_idx:
+                continue
+            ic_idx = link.parent_ic_idx
+            if ic_idx < len(positions) and positions[ic_idx] is not None:
+                for p_idx in link.ic_pad_indices:
+                    anchors.append(_pad_world_xy_env(components[ic_idx], p_idx, positions[ic_idx]))
+        if anchors:
+            return anchors, float(crystal_ring_mm)
+
+    if cs.role in ("esd_tvs", "fuse") and protection_ring_mm > 0.0:
+        anchors = []
+        for link in semantics.protection_links:
+            if link.prot_idx != active_comp_idx:
+                continue
+            ci = link.connector_idx
+            if ci < len(positions) and positions[ci] is not None:
+                anchors.append(_pad_world_xy_env(components[ci], link.connector_pad_idx, positions[ci]))
+        if anchors:
+            return anchors, float(protection_ring_mm)
+
+    if diff_pair_ring_mm > 0.0 and semantics.diff_pair_links:
+        anchors = []
+        for a, b in semantics.diff_pair_links:
+            partner = b if a == active_comp_idx else (a if b == active_comp_idx else -1)
+            if partner >= 0 and partner < len(positions) and positions[partner] is not None:
+                pos = positions[partner]["position"]
+                anchors.append((float(pos[0]), float(pos[1])))
+        if anchors:
+            return anchors, float(diff_pair_ring_mm)
+
+    return None
+
+
 def compute_action_mask(
     design: dict,
     active_comp_idx: int,
@@ -460,17 +555,24 @@ def compute_action_mask(
     enforce_edge_parts: bool = False,
     edge_io_band_mm: float = 3.5,
     hv_creepage_mm: float = 0.0,
+    enforce_parent_rings: bool = False,
+    decap_ring_mm: float = 8.0,
+    crystal_ring_mm: float = 10.0,
+    protection_ring_mm: float = 14.0,
+    diff_pair_ring_mm: float = 12.0,
 ) -> np.ndarray:
     """Rotation-, layer-, and domain-aware hard PCB action mask (1 = legal).
 
     Returns a flat float32 array of shape ``(n_rotations * H * W,)`` indexed as
     ``rot_idx * (H * W) + row * W + col``.
 
-    When ``mask_geometry == "courtyard_fallback"`` (v4/v5 default), uses a
+    When ``mask_geometry == "courtyard_fallback"`` (v4–v6 default), uses a
     strict guaranteed-feasible fallback hierarchy:
-      1. Full v5 hard mask: ``courtyard * pad_hull`` + edge clearance +
+      1. Full hard mask: ``courtyard * pad_hull`` + edge clearance +
          board/antenna keep-outs + RF outward facing + edge-part band +
-         HV–LV creepage / netclass clearance.
+         HV–LV creepage + parent-anchored proximity rings (1× radius).
+      1b. Widen parent rings to 2× radius if 1× ring leaves 0 legal cells.
+      1c. Relax parent rings while keeping all other v5 hard rules.
       2. Relax soft-edge/creepage/edge-clearance while keeping keep-outs +
          ``courtyard * pad_hull``.
       3. Relax keep-outs to ``courtyard * pad_hull``.
@@ -485,6 +587,7 @@ def compute_action_mask(
         or enforce_keepouts
         or enforce_edge_parts
         or hv_creepage_mm > 0.0
+        or enforce_parent_rings
     )
 
     if mask_geometry == "courtyard_fallback":
@@ -501,8 +604,8 @@ def compute_action_mask(
             mask_geometry="pad_hull",
         )
         if has_v5_rules:
-            # Tier 1: Full v5 hard rules intersected with pad_hull.
-            crtyd_v5 = compute_action_mask(
+            # Tier 1: Full v6 hard rules (including 1x parent proximity rings) * pad_hull.
+            crtyd_v6 = compute_action_mask(
                 design,
                 active_comp_idx,
                 H,
@@ -518,10 +621,64 @@ def compute_action_mask(
                 enforce_edge_parts=enforce_edge_parts,
                 edge_io_band_mm=edge_io_band_mm,
                 hv_creepage_mm=hv_creepage_mm,
+                enforce_parent_rings=enforce_parent_rings,
+                decap_ring_mm=decap_ring_mm,
+                crystal_ring_mm=crystal_ring_mm,
+                protection_ring_mm=protection_ring_mm,
+                diff_pair_ring_mm=diff_pair_ring_mm,
             )
-            tier1 = crtyd_v5 * pad_mask_base
+            tier1 = crtyd_v6 * pad_mask_base
             if float(tier1.sum()) > 0.0:
                 return tier1
+            # Tier 1b: Widen parent rings to 2x radius before dropping rings.
+            if enforce_parent_rings:
+                crtyd_ring2 = compute_action_mask(
+                    design,
+                    active_comp_idx,
+                    H,
+                    W,
+                    res,
+                    min_spacing_mm,
+                    n_rotations=n_rotations,
+                    active_bottom_layer=active_bottom_layer,
+                    mask_geometry="courtyard",
+                    semantics=semantics,
+                    edge_clearance_mm=edge_clearance_mm,
+                    enforce_keepouts=enforce_keepouts,
+                    enforce_edge_parts=enforce_edge_parts,
+                    edge_io_band_mm=edge_io_band_mm,
+                    hv_creepage_mm=hv_creepage_mm,
+                    enforce_parent_rings=True,
+                    decap_ring_mm=2.0 * decap_ring_mm,
+                    crystal_ring_mm=2.0 * crystal_ring_mm,
+                    protection_ring_mm=2.0 * protection_ring_mm,
+                    diff_pair_ring_mm=2.0 * diff_pair_ring_mm,
+                )
+                tier1b = crtyd_ring2 * pad_mask_base
+                if float(tier1b.sum()) > 0.0:
+                    return tier1b
+                # Tier 1c: Drop parent rings while preserving all other hard rules.
+                crtyd_no_ring = compute_action_mask(
+                    design,
+                    active_comp_idx,
+                    H,
+                    W,
+                    res,
+                    min_spacing_mm,
+                    n_rotations=n_rotations,
+                    active_bottom_layer=active_bottom_layer,
+                    mask_geometry="courtyard",
+                    semantics=semantics,
+                    edge_clearance_mm=edge_clearance_mm,
+                    enforce_keepouts=enforce_keepouts,
+                    enforce_edge_parts=enforce_edge_parts,
+                    edge_io_band_mm=edge_io_band_mm,
+                    hv_creepage_mm=hv_creepage_mm,
+                    enforce_parent_rings=False,
+                )
+                tier1c = crtyd_no_ring * pad_mask_base
+                if float(tier1c.sum()) > 0.0:
+                    return tier1c
             # Tier 2: Keep board/antenna keep-outs + courtyard*pad, relax edge/creepage.
             if enforce_keepouts and (edge_clearance_mm > 0.0 or enforce_edge_parts or hv_creepage_mm > 0.0):
                 crtyd_ko = compute_action_mask(
@@ -785,6 +942,29 @@ def compute_action_mask(
             r_bot_start = max(0, min(H, int(math.ceil((bh - band - a_max_y) / res - 0.5))))
             if r_top_excl < r_bot_start and c_left_excl < c_right_start:
                 mask_3d[r_idx, r_top_excl:r_bot_start, c_left_excl:c_right_start] = 0.0
+
+    # Guard 5: Parent-anchored proximity ring mask for decaps, crystals,
+    # protection parts, and diff-pair partner passives whose parent is already placed.
+    if enforce_parent_rings and semantics is not None:
+        ring_spec = _parent_ring_anchors(
+            design,
+            active_comp_idx,
+            semantics,
+            decap_ring_mm=decap_ring_mm,
+            crystal_ring_mm=crystal_ring_mm,
+            protection_ring_mm=protection_ring_mm,
+            diff_pair_ring_mm=diff_pair_ring_mm,
+        )
+        if ring_spec is not None:
+            anchors, ring_mm = ring_spec
+            xs_grid = bx + (np.arange(W, dtype=np.float32) + 0.5) * res
+            ys_grid = by + (np.arange(H, dtype=np.float32) + 0.5) * res
+            ring_ok = np.zeros((H, W), dtype=bool)
+            r2 = float(ring_mm) ** 2
+            for ax_, ay_ in anchors:
+                d2 = (xs_grid[None, :] - float(ax_)) ** 2 + (ys_grid[:, None] - float(ay_)) ** 2
+                ring_ok |= (d2 <= r2)
+            mask_3d[:, ~ring_ok] = 0.0
 
     return mask_3d.ravel()
 
@@ -1393,6 +1573,8 @@ class PcbPlacementEnv(gym.Env):
                 "c_crystal_active": 0.0,
                 "c_edge_io": 0.0,
                 "c_edge_io_active": 0.0,
+                "c_diff_pair": 0.0,
+                "c_diff_pair_active": 0.0,
                 "c_thermal": 0.0,
                 "c_thermal_active": 0.0,
             }
@@ -1400,6 +1582,7 @@ class PcbPlacementEnv(gym.Env):
         r_tier2 = (
             float(getattr(self.cfg, "tier2_w_crystal", 1.0)) * dom_costs["c_crystal"]
             + float(getattr(self.cfg, "tier2_w_bulk_cap", 0.5)) * dom_costs["c_bulk_cap"]
+            + float(getattr(self.cfg, "tier2_w_diff_pair", 1.0)) * dom_costs.get("c_diff_pair", 0.0)
             + float(getattr(self.cfg, "tier2_w_thermal", 0.0)) * dom_costs["c_thermal"]
         )
 
@@ -1462,6 +1645,11 @@ class PcbPlacementEnv(gym.Env):
             enforce_edge_parts=bool(getattr(self.cfg, "enforce_edge_parts", False)),
             edge_io_band_mm=float(getattr(self.cfg, "edge_io_band_mm", 3.5)),
             hv_creepage_mm=hv_cr,
+            enforce_parent_rings=bool(getattr(self.cfg, "enforce_parent_rings", False)),
+            decap_ring_mm=float(getattr(self.cfg, "decap_ring_mm", 8.0)),
+            crystal_ring_mm=float(getattr(self.cfg, "crystal_ring_mm", 10.0)),
+            protection_ring_mm=float(getattr(self.cfg, "protection_ring_mm", 14.0)),
+            diff_pair_ring_mm=float(getattr(self.cfg, "diff_pair_ring_mm", 12.0)),
         )
 
     def _build_obs(self, action_mask: np.ndarray | None = None) -> dict[str, np.ndarray]:
