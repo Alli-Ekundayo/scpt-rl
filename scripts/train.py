@@ -66,6 +66,9 @@ def build_models(cfg: SimpleNamespace):
     n_rotations = max(1, int(getattr(cfg.env, "n_rotations", 1)))
     gnn_layers = int(getattr(cfg.model, "gnn_layers", 2))
     max_query_tokens = getattr(cfg.model, "max_query_tokens", 65536)
+    use_null_slot = bool(getattr(cfg.model, "use_null_slot", True))
+    use_distance_bias = bool(getattr(cfg.model, "use_distance_bias", True))
+    use_pair_features = bool(getattr(cfg.model, "use_pair_features", True))
 
     encoder = HeteroPCBEncoder(
         node_dims=DEFAULT_NODE_DIMS,
@@ -79,6 +82,9 @@ def build_models(cfg: SimpleNamespace):
         n_layers=cfg.model.n_layers,
         max_query_tokens=max_query_tokens,
         n_rotations=n_rotations,
+        use_null_slot=use_null_slot,
+        use_distance_bias=use_distance_bias,
+        use_pair_features=use_pair_features,
     )
     value_heads = ValueHeads(
         d=cfg.model.d,
@@ -999,11 +1005,21 @@ def main(argv: list[str] | None = None) -> None:
         "--max-runtime-minutes", type=float, default=None,
         help="Optional wall-clock budget for PPO phase; saves checkpoint cleanly when reached",
     )
+    parser.add_argument(
+        "--device", default=None,
+        help="Explicit PyTorch device (e.g. cuda:0, cuda:1, cpu) for multi-GPU Kaggle T4x2 runs",
+    )
+    parser.add_argument(
+        "--n-iters", type=int, default=None,
+        help="Optional override for ppo.n_outer_iters",
+    )
     args = parser.parse_args(argv)
 
     cfg = _load_cfg(args.config)
     if args.max_runtime_minutes is not None:
         cfg.ppo.max_runtime_minutes = args.max_runtime_minutes
+    if args.n_iters is not None:
+        cfg.ppo.n_outer_iters = int(args.n_iters)
     seed = args.seed if args.seed is not None else int(getattr(cfg, "seed", 42))
     precision = args.precision if args.precision is not None else str(getattr(cfg, "precision", "auto"))
     allow_tf32 = bool(getattr(cfg, "allow_tf32", True))
@@ -1027,7 +1043,7 @@ def main(argv: list[str] | None = None) -> None:
 
     seed_everything(seed)
     configure_torch_backends(allow_tf32=allow_tf32)
-    device = _select_device()
+    device = torch.device(args.device) if args.device else _select_device()
     amp_dtype = resolve_amp_dtype(device, precision)
     logger.info(
         "Using device: %s | seed=%d | precision=%s (amp=%s) | tf32=%s",

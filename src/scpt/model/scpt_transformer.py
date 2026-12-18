@@ -54,6 +54,9 @@ class SCPTPolicy(nn.Module):
         min_length_scale: float = 0.03,
         max_length_scale: float = 1.0,
         n_rotations: int = 1,
+        use_null_slot: bool = True,
+        use_distance_bias: bool = True,
+        use_pair_features: bool = True,
     ):
         super().__init__()
         self.d = d
@@ -63,6 +66,9 @@ class SCPTPolicy(nn.Module):
         self.n_freq = n_freq
         self.n_rotations = max(1, int(n_rotations))
         self.max_query_tokens = max_grid_chunk if max_grid_chunk is not None else max_query_tokens
+        self.use_null_slot = bool(use_null_slot)
+        self.use_distance_bias = bool(use_distance_bias)
+        self.use_pair_features = bool(use_pair_features)
 
         # Spatial encoding: raw board coordinates (mm) are normalised per board
         # to [-1, 1] (isotropic, so distances are preserved) and expanded with
@@ -164,12 +170,14 @@ class SCPTPolicy(nn.Module):
         return torch.cat([xy_norm, enc], dim=-1)
 
     def _dist_bias(self, cell_xy: torch.Tensor, ctx_xy: torch.Tensor, ctx_pad: torch.Tensor | None) -> torch.Tensor:
-        """Additive attention bias (B, heads, Lc, P+1) incl. the null slot (last)."""
+        """Additive attention bias (B, heads, Lc, P [+1 if null slot])"""
         alpha = F.softplus(self.dist_alpha_raw)  # (heads,)
         d2 = (cell_xy.unsqueeze(2) - ctx_xy.unsqueeze(1)).pow(2).sum(-1)  # (B, Lc, P)
         bias = -alpha.view(1, -1, 1, 1) * d2.unsqueeze(1)  # (B, heads, Lc, P)
         if ctx_pad is not None:
             bias = bias.masked_fill(ctx_pad[:, None, None, :], float("-inf"))
+        if not self.use_null_slot:
+            return bias
         B, Hh, Lc, _ = bias.shape
         null = self.null_bias.view(1, -1, 1, 1).expand(B, Hh, Lc, 1)
         return torch.cat([bias, null], dim=-1)
@@ -247,21 +255,25 @@ class SCPTPolicy(nn.Module):
             else:
                 ctx_norm = None
                 ctx_pos = Z_placed.new_zeros(B, P, self.pos_dim)
-            kv_input = torch.cat([Z_placed, F_pair, ctx_pos], dim=-1)
+            f_pair_eff = F_pair if self.use_pair_features else torch.zeros_like(F_pair)
+            kv_input = torch.cat([Z_placed, f_pair_eff, ctx_pos], dim=-1)
             KV = self.kv_proj(kv_input)
             K, V = KV.split(self.d, dim=-1)
-            # Always append the null slot as the last key.
-            K = torch.cat([K, null_k], dim=1)
-            V = torch.cat([V, null_v], dim=1)
-            if kv_mask is not None:
-                attn_kv_mask = torch.cat(
-                    [kv_mask, torch.zeros(B, 1, dtype=torch.bool, device=kv_mask.device)], dim=1
-                )
+            if self.use_null_slot:
+                # Always append the null slot as the last key.
+                K = torch.cat([K, null_k], dim=1)
+                V = torch.cat([V, null_v], dim=1)
+                if kv_mask is not None:
+                    attn_kv_mask = torch.cat(
+                        [kv_mask, torch.zeros(B, 1, dtype=torch.bool, device=kv_mask.device)], dim=1
+                    )
+                else:
+                    attn_kv_mask = None
             else:
-                attn_kv_mask = None
+                attn_kv_mask = kv_mask
 
         def _bias_for(cell_chunk: torch.Tensor):
-            if ctx_norm is None:
+            if not self.use_distance_bias or ctx_norm is None:
                 return None
             return self._dist_bias(cell_chunk, ctx_norm, kv_mask)
 

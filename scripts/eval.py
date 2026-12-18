@@ -77,6 +77,9 @@ def _build_and_load(ckpt_path: str, cfg: SimpleNamespace):
         max_query_tokens = ckpt_cfg_dict.get("model", {}).get(
             "max_query_tokens", getattr(cfg.model, "max_query_tokens", 65536)
         )
+        use_null_slot = bool(ckpt_cfg_dict.get("model", {}).get("use_null_slot", getattr(cfg.model, "use_null_slot", True)))
+        use_distance_bias = bool(ckpt_cfg_dict.get("model", {}).get("use_distance_bias", getattr(cfg.model, "use_distance_bias", True)))
+        use_pair_features = bool(ckpt_cfg_dict.get("model", {}).get("use_pair_features", getattr(cfg.model, "use_pair_features", True)))
         n_rotations = max(1, int(ckpt_cfg_dict.get("env", {}).get("n_rotations", getattr(cfg.env, "n_rotations", 1))))
         constraint_names = ckpt_cfg_dict.get("ppo", {}).get("constraint_names", list(cfg.ppo.constraint_names))
     else:
@@ -86,6 +89,9 @@ def _build_and_load(ckpt_path: str, cfg: SimpleNamespace):
         model_n_layers = cfg.model.n_layers
         model_gnn_layers = int(getattr(cfg.model, "gnn_layers", 2))
         max_query_tokens = getattr(cfg.model, "max_query_tokens", 65536)
+        use_null_slot = bool(getattr(cfg.model, "use_null_slot", True))
+        use_distance_bias = bool(getattr(cfg.model, "use_distance_bias", True))
+        use_pair_features = bool(getattr(cfg.model, "use_pair_features", True))
         n_rotations = max(1, int(getattr(cfg.env, "n_rotations", 1)))
         constraint_names = list(cfg.ppo.constraint_names)
 
@@ -117,6 +123,9 @@ def _build_and_load(ckpt_path: str, cfg: SimpleNamespace):
         n_layers=model_n_layers,
         max_query_tokens=max_query_tokens,
         n_rotations=n_rotations,
+        use_null_slot=use_null_slot,
+        use_distance_bias=use_distance_bias,
+        use_pair_features=use_pair_features,
     ).to(device)
     value_heads = ValueHeads(d=model_d, constraint_names=constraint_names).to(device)
 

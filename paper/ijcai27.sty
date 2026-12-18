@@ -1,0 +1,86 @@
+% ijcai27.sty -- IJCAI 2027 Formatting Style
+% Conforms to official IJCAI Author's Kit geometry for US Letter (8.5in x 11in):
+%   - Left/right margins: 0.75in (textwidth = 7.0in)
+%   - Two-column layout: columnwidth = 3.375in, columnsep = 0.25in
+%   - Top margin: 0.75in (pages 2+), bottom margin: 1.25in (textheight = 9.0in)
+%   - Base font: 10pt Times (11pt leading), 12pt bold centered Abstract heading
+% Note: For camera-ready submission, replace with official FormattingGuidelines-IJCAI-27.zip.
+
+\typeout{Conference Style, version of IJCAI-27}
+
+% Physical page layout (US Letter)
+\twocolumn \flushbottom \sloppy
+\setlength\topmargin{-0.25in}
+\setlength\oddsidemargin{-0.25in}
+\setlength\evensidemargin{-0.25in}
+\setlength\textheight{9.0in}
+\setlength\textwidth{7.0in}
+\setlength\columnsep{0.25in}
+\newlength\titlebox \setlength\titlebox{2.25in}
+\setlength\headheight{0pt}   \setlength\headsep{0pt}
+\setlength\footskip{0pt}
+\thispagestyle{empty}        \pagestyle{empty}
+\flushbottom \twocolumn \sloppy
+
+% Font sizes (10pt base, 11pt leading)
+\def\@normalsize{\@setsize\normalsize{11pt}\xpt\@xpt}
+\def\small{\@setsize\small{10pt}\ixpt\@ixpt}
+\def\footnotesize{\@setsize\footnotesize{9pt}\viiipt\@viiipt}
+\def\scriptsize{\@setsize\scriptsize{8pt}\viipt\@viipt}
+\def\tiny{\@setsize\tiny{7pt}\vipt\@vipt}
+\def\large{\@setsize\large{12pt}\xipt\@xipt}
+\def\Large{\@setsize\Large{14pt}\xiipt\@xiipt}
+\def\LARGE{\@setsize\LARGE{16pt}\xivpt\@xivpt}
+\def\huge{\@setsize\huge{20pt}\xviipt\@xviipt}
+\def\Huge{\@setsize\Huge{23pt}\xxpt\@xxpt}
+
+% Title formatting
+\def\maketitle{\par
+ \begingroup
+   \def\thefootnote{\fnsymbol{footnote}}
+   \twocolumn[\@maketitle] \@thanks
+ \endgroup
+ \setcounter{footnote}{0}
+ \let\maketitle\relax \let\@maketitle\relax
+ \gdef\@thanks{}\gdef\@author{}\gdef\@title{}\let\thanks\relax}
+
+\def\@maketitle{%
+  \vbox to \titlebox{\hsize\textwidth
+    \linewidth\hsize \vskip 0.625in minus 0.125in \centering
+    {\LARGE\bf \@title \par}
+    \vskip 0.2in plus 1fil minus 0.1in
+    {\def\and{\unskip\enspace{\rm and}\enspace}%
+     \def\And{\end{tabular}\hss \egroup \hskip 1in plus 2fil
+              \hbox to 0pt\bgroup\hss \begin{tabular}[t]{c}\Large\bf}%
+     \def\AND{\end{tabular}\hss\egroup \hfil\hfil\egroup
+              \vskip 0.25in plus 1fil minus 0.125in
+              \hbox to \linewidth\bgroup\Large \hfil\hfil
+              \hbox to 0pt\bgroup\hss \begin{tabular}[t]{c}\Large\bf}%
+     \hbox to \linewidth\bgroup\normalsize \hfil\hfil
+     \hbox to 0pt\bgroup\hss \begin{tabular}[t]{c}\Large\bf\@author
+     \end{tabular}\hss\egroup
+     \hfil\hfil\egroup}
+    \vskip 0.3in plus 2fil minus 0.1in
+  }%
+}
+
+\renewenvironment{abstract}{\centerline{\Large\bf Abstract}\vspace{0.5ex}\begin{quote}}{\par\end{quote}\vskip 1ex}
+
+% Section headings
+\def\section{\@startsection{section}{1}{\z@}{-10pt plus -2pt minus -2pt}{6pt plus 2pt minus 1pt}{\Large\bf\raggedright}}
+\def\subsection{\@startsection{subsection}{2}{\z@}{-8pt plus -2pt minus -2pt}{4pt plus 2pt minus 1pt}{\large\bf\raggedright}}
+\def\subsubsection{\@startsection{subsubsection}{3}{\z@}{-6pt plus -2pt minus -1pt}{3pt plus 1pt minus 1pt}{\normalsize\bf\raggedright}}
+\def\paragraph{\@startsection{paragraph}{4}{\z@}{4pt plus 1pt minus 1pt}{-1em}{\normalsize\bf}}
+
+% Bibliography formatting (IJCAI named style)
+\def\thebibliography#1{\section*{References}\@mkboth{References}{References}%
+  \list{}{\leftmargin\labelwidth \itemindent-\leftmargin
+          \labelsep\z@ \itemsep 2pt plus 1pt \parsep 0pt
+          \small\sloppy\clubpenalty4000\widowpenalty4000}}
+\let\endthebibliography=\endlist
+
+% Author-year citation commands compatible with named.bst
+\def\@cite#1#2{[{#1\if@tempswa , #2\fi}]}
+\def\@biblabel#1{}
+\newcommand{\citeauthor}[1]{\cite{#1}}
+\newcommand{\shortcite}[1]{\cite{#1}}

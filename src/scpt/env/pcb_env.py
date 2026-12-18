@@ -560,7 +560,8 @@ def compute_action_mask(
     crystal_ring_mm: float = 10.0,
     protection_ring_mm: float = 14.0,
     diff_pair_ring_mm: float = 12.0,
-) -> np.ndarray:
+    return_tier: bool = False,
+) -> np.ndarray | tuple[np.ndarray, str]:
     """Rotation-, layer-, and domain-aware hard PCB action mask (1 = legal).
 
     Returns a flat float32 array of shape ``(n_rotations * H * W,)`` indexed as
@@ -629,7 +630,7 @@ def compute_action_mask(
             )
             tier1 = crtyd_v6 * pad_mask_base
             if float(tier1.sum()) > 0.0:
-                return tier1
+                return (tier1, "tier1_full") if return_tier else tier1
             # Tier 1b: Widen parent rings to 2x radius before dropping rings.
             if enforce_parent_rings:
                 crtyd_ring2 = compute_action_mask(
@@ -656,7 +657,7 @@ def compute_action_mask(
                 )
                 tier1b = crtyd_ring2 * pad_mask_base
                 if float(tier1b.sum()) > 0.0:
-                    return tier1b
+                    return (tier1b, "tier1b_ring2x") if return_tier else tier1b
                 # Tier 1c: Drop parent rings while preserving all other hard rules.
                 crtyd_no_ring = compute_action_mask(
                     design,
@@ -678,7 +679,7 @@ def compute_action_mask(
                 )
                 tier1c = crtyd_no_ring * pad_mask_base
                 if float(tier1c.sum()) > 0.0:
-                    return tier1c
+                    return (tier1c, "tier1c_no_ring") if return_tier else tier1c
             # Tier 2: Keep board/antenna keep-outs + courtyard*pad, relax edge/creepage.
             if enforce_keepouts and (edge_clearance_mm > 0.0 or enforce_edge_parts or hv_creepage_mm > 0.0):
                 crtyd_ko = compute_action_mask(
@@ -696,7 +697,7 @@ def compute_action_mask(
                 )
                 tier2 = crtyd_ko * pad_mask_base
                 if float(tier2.sum()) > 0.0:
-                    return tier2
+                    return (tier2, "tier2_keepout") if return_tier else tier2
         # Tier 3: Courtyard intersected with pad_hull.
         crtyd_mask = compute_action_mask(
             design,
@@ -711,7 +712,7 @@ def compute_action_mask(
         )
         tier3 = crtyd_mask * pad_mask_base
         if float(tier3.sum()) > 0.0:
-            return tier3
+            return (tier3, "tier3_crtyd_pad") if return_tier else tier3
         # Tier 4: Pad-hull (with keep-outs if feasible).
         if enforce_keepouts:
             pad_ko = compute_action_mask(
@@ -728,8 +729,8 @@ def compute_action_mask(
                 enforce_keepouts=True,
             )
             if float(pad_ko.sum()) > 0.0:
-                return pad_ko
-        return pad_mask_base
+                return (pad_ko, "tier4_pad_ko") if return_tier else pad_ko
+        return (pad_mask_base, "tier4_pad_fallback") if return_tier else pad_mask_base
 
     n_rot = max(1, int(n_rotations))
     angles = rotation_angles(n_rot)
@@ -966,7 +967,8 @@ def compute_action_mask(
                 ring_ok |= (d2 <= r2)
             mask_3d[:, ~ring_ok] = 0.0
 
-    return mask_3d.ravel()
+    flat = mask_3d.ravel()
+    return (flat, f"direct_{mask_geometry}") if return_tier else flat
 
 
 @dataclass
@@ -987,6 +989,7 @@ class _EnvState:
     running_clearance_mm2: float = 0.0
     placed_xs: list[float] | None = None
     placed_ys: list[float] | None = None
+    mask_tier_counts: dict[str, int] | None = None
 
 
 class PcbPlacementEnv(gym.Env):
@@ -1265,6 +1268,7 @@ class PcbPlacementEnv(gym.Env):
             running_clearance_mm2=running_clearance_mm2,
             placed_xs=placed_xs,
             placed_ys=placed_ys,
+            mask_tier_counts={},
         )
         return self._build_obs(), {}
 
@@ -1417,6 +1421,7 @@ class PcbPlacementEnv(gym.Env):
             "total_components": n_total,
             "placed_fraction": st.placed_count / max(n_total, 1),
             "infeasible": bool(infeasible),
+            "mask_tier_counts": dict(st.mask_tier_counts) if st.mask_tier_counts else {},
         }
 
     def _compute_costs(
@@ -1629,7 +1634,7 @@ class PcbPlacementEnv(gym.Env):
             if bool(getattr(self.cfg, "enforce_hv_creepage", False))
             else 0.0
         )
-        return compute_action_mask(
+        mask, tier_name = compute_action_mask(
             self.state.design,
             active_comp_idx,
             self.H,
@@ -1650,7 +1655,12 @@ class PcbPlacementEnv(gym.Env):
             crystal_ring_mm=float(getattr(self.cfg, "crystal_ring_mm", 10.0)),
             protection_ring_mm=float(getattr(self.cfg, "protection_ring_mm", 14.0)),
             diff_pair_ring_mm=float(getattr(self.cfg, "diff_pair_ring_mm", 12.0)),
+            return_tier=True,
         )
+        if self.state.mask_tier_counts is None:
+            self.state.mask_tier_counts = {}
+        self.state.mask_tier_counts[tier_name] = self.state.mask_tier_counts.get(tier_name, 0) + 1
+        return mask
 
     def _build_obs(self, action_mask: np.ndarray | None = None) -> dict[str, np.ndarray]:
         st = self.state
