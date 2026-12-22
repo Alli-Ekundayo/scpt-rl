@@ -1,0 +1,22 @@
+{
+  "stage": "stage1",
+  "precision": "bf16",
+  "started_at": "2026-12-22 00:44:22 UTC",
+  "phases": {
+    "dataset": {
+      "total_required": 78,
+      "missing": [],
+      "ok": true
+    },
+    "stage1": {
+      "pytest": {
+        "status": "ok",
+        "wall_s": 18.5
+      },
+      "test_ood": "done",
+      "val": "cached",
+      "rl_pcb": "cached"
+    }
+  },
+  "finished_at": "2026-12-22 01:35:58 UTC"
+}

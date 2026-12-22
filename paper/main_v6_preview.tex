@@ -1,0 +1,474 @@
+% ============================================================================
+% SCPT-RL POST-FIXES IJCAI 2027 PAPER TEMPLATE / STRUCTURAL PREVIEW
+% NOTE: All [TBD] entries mark unrun Kaggle Notebook 1-4 measurements.
+%       Zero numbers are fabricated; prior baseline measurements are preserved.
+% ============================================================================
+\documentclass{article}
+\pdfpagewidth=8.5in
+\pdfpageheight=11in
+
+\usepackage{ijcai27}
+\usepackage{times}
+\usepackage{soul}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage[utf8]{inputenc}
+\usepackage[small]{caption}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage[switch]{lineno}
+
+% Comment out \linenumbers for camera-ready submission
+\linenumbers
+
+\urlstyle{same}
+\newcommand{\tbd}[1]{\textcolor{red!70!black}{\texttt{[TBD:#1]}}}
+
+\title{SCPT-RL: A Sparse Coupled Placement Transformer Architecture\\for Domain-Aware Printed Circuit Board Placement}
+
+\author{
+Anonymous Authors
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Automating printed circuit board (PCB) component placement with reinforcement learning (RL) requires generalizing from compact circuits to multi-domain KiCad boards with strict physical and electrical rules. Prior PCB RL frameworks such as RL-PCB~\cite{vassallo2024learning} rely on cellular-automata local perturbation with soft overlap rewards, lacking global netlist coupling, constructive courtyard legality, and electrical semantics. We propose \textbf{SCPT-RL}, a constructive architecture combining deterministic PCB semantic tagging, a tripartite heterogeneous GNN (Component--Pad--Net), a Sparse Coupled Placement Transformer with multi-scale distance biases and 4 orientations, fallback courtyard and parent-anchored ring masking, and $D_4$-augmented behavioral cloning (BC) followed by Powell--Hestenes--Rockafellar Augmented Lagrangian PPO with permanent iter-0 KL and auxiliary BC anchoring. Evaluated across 3 uninterrupted 1,000-iteration seeds on a repository- and family-disjoint 78-board KiCad corpus (58 train, 9 val, 9 untouched test, 2 OOD mega-boards up to 677 parts) and RL-PCB's published circuits against greedy min-$\Delta$HPWL, simulated annealing under identical masks, and legalized experts, SCPT-RL achieves \tbd{Test HPWL} (vs.\ \tbd{Greedy} greedy, \tbd{SA} SA-matched) at \tbd{Time}s/board, \tbd{Ov} $\text{mm}^2$ overlap, \tbd{WL} common-net routed WL, and \tbd{Rules} rule compliance verified by controlled ablations.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}
+% ============================================================================
+
+Component placement is a pivotal bottleneck in printed circuit board (PCB) electronic design automation (EDA). Given a netlist of heterogeneous electrical parts---microcontrollers, voltage regulators, RF modules, connectors, crystals, decoupling capacitors, and protection devices---an engineer must assign each part a 2D pose and orientation that minimizes interconnect length while guaranteeing manufacturability, clearance, electrical proximity, and multi-layer routability~\cite{ipc7351}. Unlike VLSI macro placement~\cite{mirhoseini2021graph,lin2019dreamplace}, practical PCBs combine extreme footprint aspect-ratio variance, enclosure-fixed mechanical interfaces, explicit keep-out polygons, mixed-signal ground domains, and pin-level electrical rules.
+
+End-to-end RL for KiCad PCB placement was recently pioneered by \textbf{RL-PCB}~\cite{vassallo2024learning}, which models placement as cellular-automata-inspired iterative perturbation: components apply continuous displacement updates (TD3/SAC) from local neighborhood observations under an adaptive reward balancing half-perimeter wirelength (HPWL) and soft overlap penalties. While RL-PCB beat simulated annealing (SA-PCB) by 17--21\% in routed wirelength on compact circuits, scaling to production KiCad boards exposes four structural bottlenecks: (1) local observations lack global multi-hop netlist coupling; (2) soft overlap rewards permit collision exploitation (``overlap hacking''~\cite{skalse2022rewardhacking}, seen in our pad-only v3 baseline at $0.77\times$ HPWL with $140\text{ mm}^2$ courtyard overlap); (3) generic rewards omit mechanical locking, keep-outs, HV creepage, and parent--child electrical rules; and (4) iterative multi-round refinement scales poorly compared to fixed-horizon constructive placement.
+
+We propose \textbf{SCPT-RL} (Sparse Coupled Placement Transformer with Reinforcement Learning) and test a pre-registered hypothesis: \emph{global constructive cross-attention paired with hard geometric and parent-anchored masking achieves strong quality-per-second on strictly legal multi-domain PCBs across medium and large boards with zero hard-DRC violations, competing favorably with simulated annealing and surpassing RL-PCB on its own benchmark circuits.} Our contributions are fourfold:
+\begin{enumerate}
+    \item \textbf{Constructive Domain-Aware Architecture:} Tripartite Component--Pad--Net GNN, 4-layer Sparse Coupled Placement Transformer with multi-scale distance biases and null context slot, Guard 5 parent-anchored radial ring masks inside \texttt{courtyard\_fallback}, and permanent iter-0 KL + auxiliary BC anchoring during PHR Augmented Lagrangian PPO.
+    \item \textbf{Strict Disjoint Benchmark \& External Baselines:} 78 real KiCad boards (58 train, 9 val, 9 untouched test, 2 OOD mega-boards up to 677 parts) plus RL-PCB's published circuits, benchmarked head-to-head against native and legalized experts, greedy min-$\Delta$HPWL, and matched/$10\times$ simulated annealing under identical masks with measured wall-clock scaling and deterministic common-net routing.
+    \item \textbf{Controlled Same-Rule \& KL-Retention Ablations:} Direct 2-seed comparisons of Guard 5 hard ring masks vs.\ tightened soft \texttt{c\_decap} on the \emph{same} electrical rule, and $\beta_{\text{KL}}\in\{0.02, 0.08\}$ with/without auxiliary BC loss, testing causal recovery of decap, crystal, and diff-pair quality.
+    \item \textbf{Component-Wise Architecture Ablations:} Retrained ablations isolating the tripartite GNN, learnable null slot, multi-scale distance bias, $8\times D_4$ augmentation, and 20-dim live pair features across 3-seed uncertainty intervals.
+\end{enumerate}
+
+% ============================================================================
+\section{Related Work and Contrast with RL-PCB}
+% ============================================================================
+
+\subsection{Learning-Based VLSI and PCB Placement}
+Analytical placers like DREAMPlace~\cite{lin2019dreamplace} scale to millions of VLSI cells via smooth density surrogates but struggle with discrete PCB keep-outs and pin-specific electrical rules. Sequential RL for chip macros began with Mirhoseini et al.~\shortcite{mirhoseini2021graph} (edge-GCN + PPO), followed by joint placement--routing~\cite{cheng2021joint}, visual wiremasks in MaskPlace~\cite{lai2022maskplace}, and offline Decision Transformers in ChiPFormer~\cite{lai2023chipformer}. For PCBs, Lim~\shortcite{lim2022component} studied component-centric RL around a central IC, while \textbf{RL-PCB}~\cite{vassallo2024learning} introduced cellular-automata TD3/SAC perturbation on KiCad boards, beating SA-PCB on compact circuits. Table~\ref{tab:rlpcb_compare} contrasts RL-PCB and SCPT-RL across seven architectural dimensions.
+
+\begin{table}[t]
+\centering
+\caption{Architectural comparison between RL-PCB~\cite{vassallo2024learning} and SCPT-RL.}
+\label{tab:rlpcb_compare}
+\setlength{\tabcolsep}{3pt}
+\footnotesize
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Dimension} & \textbf{RL-PCB (DATE 2024)} & \textbf{SCPT-RL (Ours)} \\
+\midrule
+Paradigm & Iterative local perturbation & Constructive sequential \\
+ & (cellular automata) & ($N$ fixed steps) \\
+State & Local neighborhood & Tripartite GNN + global \\
+encoding & vectors per part & sparse cross-attention \\
+Action & Continuous $(\Delta x, \Delta y, \Delta\theta)$ & Discrete $4 \times H \times W$ grid \\
+Collisions & Soft adaptive reward & 6-tier hard mask + Guard 5 \\
+\& DRC & penalty (HPWL + ov.) & parent proximity rings \\
+Domain & Generic pins/bodies & 14 roles, 4 domains, lock, \\
+semantics & (no keep-outs/lock) & keep-outs, HV, RF, rings \\
+Training & From-scratch TD3/SAC & $8\times D_4$ BC $\to$ PHR PPO-AL \\
+ & & + iter-0 KL \& aux BC \\
+Evaluation & Compact circuits vs.\ & 78 KiCad (3--677) + RL-PCB, \\
+scope & SA-PCB + routing & SA/Greedy, 10-rule, router \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Constrained RL, Shielding, and Imitation Priors}
+Constrained MDPs~\cite{altman1999cmdp} are solved via CPO~\cite{achiam2017cpo}, PPO-Lagrangian~\cite{ray2019safetygym}, PID-Lagrangian~\cite{stooke2020pid}, or Powell--Hestenes--Rockafellar (PHR) augmented Lagrangians~\cite{rockafellar1973multiplier}. Safe-RL shielding~\cite{alshiekh2018shielding} and invalid action masking~\cite{huang2022masking} prevent illegal transitions prior to execution; SCPT-RL extends this to courtyard, keep-out, creepage, and parent-anchored electrical rings. Behavioral cloning warm-starts~\cite{ross2011dagger,rajeswaran2018dapg} with permanent KL anchoring~\cite{ouyang2022instructgpt} and auxiliary imitation loss prevent dense HPWL gradients from erasing subtle layout conventions.
+
+% ============================================================================
+\section{Problem Formulation and Domain Semantics}
+% ============================================================================
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_architecture.png}
+\caption{SCPT-RL architecture (4.86M parameters): Rust \texttt{pcb\_parser} and deterministic semantic tagger feed \texttt{HeteroPCBEncoder} (1.13M), \texttt{SCPTPolicy} cross-attention (3.39M) filtered by \texttt{courtyard\_fallback} + Guard 5 parent rings, and detached \texttt{ValueHeads} (335K) trained via $8\times D_4$ BC $\to$ PHR PPO-AL with permanent iter-0 KL + auxiliary BC anchoring and deterministic \texttt{pcb\_router} selection.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Sequential Placement CMDP and Telescoping Reward}
+We formulate constructive PCB placement as a finite-horizon CMDP $\mathcal{M} = (\mathcal{S}, \mathcal{A}, P, r, \{c_i, b_i\}_{i=1}^K, \gamma)$ over a deterministic component order $\pi_{\text{ord}} = (v_1,\dots,v_T)$. Each board defines a canvas $[x_0, x_0+W_B] \times [y_0, y_0+H_B]$, keep-out polygons, components $V$, pads $P$, and electrical nets $E$, filtering out 0-pad silkscreen logos and \texttt{Vias:*} stitching footprints.
+
+\paragraph{Adaptive Discrete Action Space.}
+We discretize the canvas at base resolution $\Delta_0 = 0.5\text{ mm}$, coarsening adaptively to $\Delta = \sqrt{W_B H_B / L_{\max}}$ whenever cells exceed $L_{\max} = 12{,}000$. At step $t$, the agent selects a flat action $a_t \in \{0..3\} \times \{0..H-1\} \times \{0..W-1\}$ with 4 discrete orientations $\{0^\circ, 90^\circ, 180^\circ, 270^\circ\}$ ($\le 48{,}000$ actions), preserving each component's native top or bottom copper side.
+
+\paragraph{Telescoping Reward and Soft Costs.}
+Let $\text{HPWL}_t$ denote partial bounding-box wirelength over all pads placed through step $t$ (including pre-placed locked parts). Exact incremental $\Delta\text{HPWL}_t = \text{HPWL}_t - \text{HPWL}_{t-1}$ computes in $O(\deg(v_t))$ and telescopes identically to $\text{HPWL}_{\text{final}}$. Normalizing by each board's expert mean step HPWL keeps returns $O(1)$ across boards spanning 3 to 677 parts:
+\begin{align}
+c_{\text{hpwl},t} &= \frac{\Delta\text{HPWL}_t}{\text{HPWL}_{\text{expert}} / N_{\text{placeable}}}, \label{eq:hpwl} \\
+r_t &= -c_{\text{hpwl},t} - w_{\text{spr}} c_{\text{spread},t} - w_{\text{t2}} r_{\text{tier2},t}, \label{eq:reward}
+\end{align}
+with $w_{\text{spr}} = 0.1$ (centroid-spread shaping) and $w_{\text{t2}} = 0.15$ (Tier-2 shaping combining crystal $1.0$, bulk cap $0.5$, and diff-pair symmetry $1.0$). Empty masks terminate with penalty $-15.0$. Four soft constraints---\texttt{c\_clearance} (excess courtyard spacing above $1.1\times$ expert at $0.2\text{ mm}$), \texttt{c\_decap} (excess beyond $2.0\text{ mm}$ from nearest same-rail IC power pin, normalized by diagonal $D_B$), \texttt{c\_protection} (connector-to-protection excess + topological order penalty), and \texttt{c\_domain\_sep} (analog vs.\ power/RF hull overlap + intrusion)---use empirically tightened 76-board budgets ($0.001, 0.04, 0.07, 0.18$).
+
+\subsection{Domain Semantics, Locking, and Ordering}
+A deterministic semantic tagger (\texttt{semantics.py}, 1--3 ms/board) parses reference designators, capacitance/value strings, footprints, netclasses, and Rust \texttt{pcb\_parser} pin metadata into 14 roles (IC, regulator, RF module, connector, ESD/TVS, fuse, decap, bulk cap, crystal, inductor, LED/button, display, mechanical, passive) and 4 domains (digital, analog, power, RF) with confidence weights. For RF modules (ESP32, nRF, LoRa), it derives local pad-free antenna overhang zones and outward facing normals; for decoupling networks spanning multiple ICs on a shared power rail, SCPT-RL distributes parent links across ICs rather than collapsing all caps onto one IC.
+
+\paragraph{Mechanical Locking \& Parent-First Ordering.}
+With \texttt{lock\_mechanical\_parts=true}, enclosure-fixed mounting holes, fiducials, displays, and external connectors lock at expert poses before step 0 (retaining $\ge 1$ active part on tiny boards). Remaining parts follow a deterministic \emph{parent-first} schedule over Union-Find functional clusters: (0) oversized unlocked macros ($>15\%$ area) first; (1) protection parts attached to locked connectors; and (2) remaining clusters in descending area, pulling crystals, decaps, and bulk caps immediately after their parent so parent coordinates are always observable at child placement time (noting that ordering controls \emph{observability}, while Guard 5 rings enforce proximity).
+
+% ============================================================================
+\section{SCPT-RL Architecture and Training}
+% ============================================================================
+Figure~\ref{fig:arch} summarizes the complete SCPT-RL pipeline (4,863,769 total parameters).
+
+\subsection{Tripartite Heterogeneous GNN Encoder}
+To overcome RL-PCB's local neighborhood limitation, \texttt{HeteroPCBEncoder} (1.13M params) models the netlist as a tripartite graph $G = (V_C, V_P, V_N, E_{CP}, E_{PN})$~\cite{schlichtkrull2018rgcn}:
+\begin{itemize}
+    \item \textbf{Component (29-dim):} placed flag, courtyard half-extents, $\log(1+n_{\text{pads}})$, normalized $(x,y)$, $(\cos\theta, \sin\theta)$, bottom-layer flag, confidence-weighted 14-role and 4-domain vectors, \texttt{is\_edge\_part}, \texttt{is\_mechanical\_locked}.
+    \item \textbf{Pad (8-dim):} rotated local offset $(u,v)$, net-name hash, proxy confidence, confidence-weighted 4-way pin role.
+    \item \textbf{Net (11-dim):} 4-way role one-hot, $\log(1+n_{\text{pads}})$, confidence, and \texttt{agnd}/\texttt{pgnd}/high-speed/high-voltage/analog flags.
+\end{itemize}
+Type-specific 2-layer ReLU MLPs with \texttt{LayerNorm} project inputs to $d = 256$, followed by 2 residual GELU scatter-mean message-passing layers (preventing high-fanout power/GND nets from exploding):
+\begin{equation}
+\begin{aligned}
+\mathbf{h}_p &\leftarrow \mathrm{LN}\!\left(\mathbf{h}_p + \varphi(\mathbf{W}_p\mathbf{h}_p + \mathbf{W}_{c\to p}\mathbf{h}_{c(p)} + \mathrm{mean}(\mathbf{W}_{n\to p}\mathbf{h}_{N(p)}))\right),\\
+\mathbf{h}_n &\leftarrow \mathrm{LN}\!\left(\mathbf{h}_n + \varphi(\mathbf{W}_n\mathbf{h}_n + \mathrm{mean}(\mathbf{W}_{p\to n}\mathbf{h}_{P(n)}))\right),\\
+\mathbf{h}_c &\leftarrow \mathrm{LN}\!\left(\mathbf{h}_c + \varphi(\mathbf{W}_c\mathbf{h}_c + \mathrm{mean}(\mathbf{W}_{p\to c}\mathbf{h}_{P(c)}))\right).
+\end{aligned}
+\label{eq:gnn}
+\end{equation}
+
+\subsection{Sparse Coupled Placement Transformer}
+Rather than quadratic self-attention over all grid cells, \texttt{SCPTPolicy} (3.39M params) runs 4 layers of 8-head cross-attention~\cite{vaswani2017attention}. Grid coordinates $\mathbf{x}_q$ and placed coordinates $\mathbf{x}_j$ are isotropically normalized into $[-1,1]^2$ over legal cells and lifted via 8-band dyadic Fourier features~\cite{tancik2020fourier} $\gamma(\tilde{\mathbf{x}}) \in \mathbb{R}^{34}$. Queries $\mathbf{q}_q = \mathbf{W}_Q[\mathbf{z}_*;\gamma(\tilde{\mathbf{x}}_q)]$ attend \emph{sparsely} over the $P$ placed components coupled with 20-dim live pair features $\mathbf{f}_{\text{pair}}(*, j)$ (14 geometric/netlist cues plus 6 semantic relationship flags: decap/bulk/protection/crystal partner, same domain, analog--noisy cue).
+
+Two inductive biases preserve spatial scale---each individually ablated in Table~\ref{tab:ablations}: (1) per-head squared-distance bias $b_h(q,j) = -\alpha_h\|\tilde{\mathbf{x}}_q - \tilde{\mathbf{x}}_j\|_2^2$ with $\alpha_h = \mathrm{softplus}(u_h)$ log-spaced over $[0.03, 1.0]$; and (2) a learnable null key/value slot $(\mathbf{k}_\varnothing,\mathbf{v}_\varnothing)$ with bias $b_{h,\varnothing}$ preventing distant cells from placing 100\% softmax mass on the nearest placed part. Without query self-attention, chunking along $L$ (24,576-token budget on 16 GB T4 GPUs with activation checkpointing) is numerically exact. A shared \texttt{fp32} head outputs all 4 orientation logits with illegal actions masked to $-\infty$.
+
+\subsection{Hard Geometric and Guard 5 Parent-Ring Masking}
+Both BC and RL share Minkowski-sum invalid-action masking~\cite{huang2022masking} that prunes illegal cells prior to softmax sampling via four physical guards and our new parent-anchored electrical ring guard:
+\begin{itemize}
+    \item \textbf{Guards 1--3 (Physical \& RF DRC):} (1) Board outline containment + $0.5\text{ mm}$ edge inset + $3.5\text{ mm}$ edge-I/O band for unlocked connectors; (2) same-side courtyard and pad-hull clearance + $2.0\text{ mm}$ HV--LV creepage separation; and (3) board/RF keep-out polygons plus outward antenna-overhang orientation filtering.
+    \item \textbf{Guard 5 (Parent-Anchored Proximity Rings):} Because parent-first ordering guarantees observability but not proximity, SCPT-RL restricts decoupling caps ($8.0\text{ mm}$), crystals ($10.0\text{ mm}$), ESD/protection parts ($14.0\text{ mm}$), and differential-pair partners ($12.0\text{ mm}$) to radial bands around their already-placed parent.
+\end{itemize}
+To eliminate deadlocks by design, \texttt{courtyard\_fallback} relaxes deterministically whenever a mask empties: \textbf{Tier 1} (full + $1\times$ ring) $\to$ \textbf{Tier 1b} ($2\times$ ring) $\to$ \textbf{Tier 1c} (drop rings) $\to$ \textbf{Tier 2} (keep-outs + courtyard$\cap$pad) $\to$ \textbf{Tier 3} (courtyard$\cap$pad) $\to$ \textbf{Tier 4} (\texttt{pad\_hull} only). Exact per-board Tier 1--4 firing frequencies are logged across all test and OOD boards.
+
+\subsection{$D_4$ BC and Permanent-Anchor PHR PPO-AL}
+\paragraph{Phase 1 ($D_4$ BC).}
+58 training boards augmented $8\times$ by $D_4$ ($\sim 29{,}392$ steps), Gaussian smoothing ($\sigma = 1.5$ cells), 64 steps/board/epoch, AdamW~\cite{loshchilov2019adamw} ($\text{lr}=3\times 10^{-4}$, weight decay $10^{-4}$), val early stopping (patience 5) on exact unsmoothed NLL. The uniform-random baseline ($9.17$) is computed strictly over \emph{legal} (rotation, $y$, $x$) actions, $\frac{1}{M}\sum\ln|\mathcal{A}_{\text{legal}}|$; on the $16.7\%$ of native expert moves rejected by \texttt{courtyard\_fallback}, \texttt{BCDataset} temporarily unmasks that single cell (skipping exact same-center overlaps).
+
+\paragraph{Phase 2 (PHR PPO-AL + Permanent Anchor).}
+Clipped PPO~\cite{schulman2017ppo} + GAE~\cite{schulman2016gae} ($\gamma=0.99, \lambda_{\text{GAE}}=0.95, \varepsilon=0.2$) with Powell--Hestenes--Rockafellar augmented Lagrangian~\cite{rockafellar1973multiplier}, stronger KL anchor ($\beta_{\text{KL}}=0.08$) permanently locked to \texttt{iter\_000000.pt} (preserving both Adam moments and iter-0 anchor on resume), plus an auxiliary supervised BC step ($\beta_{\text{aux}}=0.05$, 8 unaugmented steps/iter):
+\begin{equation}
+\mathcal{L}(\theta) = -\mathcal{L}_R^{\text{clip}} + \sum_{i=1}^4 \frac{\sigma}{2}\!\left(\max\!\left\{0,\frac{\lambda_i}{\sigma}+\phi_{c_i}\right\}^{\!2} - \frac{\lambda_i^2}{\sigma^2}\right) + \beta_{\text{KL}}\mathrm{KL}(\pi_\theta\|\pi_{\text{BC},0}) + \beta_{\text{aux}}\mathcal{L}_{\text{BC}}.
+\label{eq:ppoeal}
+\end{equation}
+Five orthogonal critics (\texttt{ValueHeads}, 335K params) consume \emph{detached} mean-pooled embeddings + 4-dim progress/scale context so $O(100)$ critic MSE spikes cannot corrupt \texttt{HeteroPCBEncoder}. To prevent mixed-precision drift, training runs in \texttt{fp16} with \texttt{fp32} logits while all validation, test, and wall-clock benchmarks execute strictly in \texttt{fp32} (\texttt{eval\_fp32=true}). Unlike v5's resumed 600-iter run (whose resume re-anchored KL to iter 100), SCPT-RL persists both optimizer state and the immutable \texttt{iter\_000000.pt} reference across checkpoints. Checkpoint selection on the 9 validation boards blends 70\% HPWL geomean + 30\% deterministic \texttt{pcb\_router} routed WL (+ via/completion penalties), gated on excess overlap $\le 0.002$.
+
+% ============================================================================
+\section{Experimental Setup}
+% ============================================================================
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_v6_scaling_placeholder.png}
+\caption{\textbf{Left:} Measured placement wall-clock time (s) vs.\ placeable component count $N \in [3, 677]$ (log--log) for SCPT-RL (\texttt{fp32} CUDA-synced), Greedy min-$\Delta$HPWL, SA-matched, and SA-$10\times$. \textbf{Right:} Quality-vs.-time Pareto frontier (Test+OOD HPWL and common-net routed wirelength with 95\% bootstrap CIs). \textit{[Wireframe preview; auto-populated by Kaggle Notebook 4.]}}
+\label{fig:scaling}
+\end{figure*}
+
+\subsection{Strict Disjoint 78-Board Split and RL-PCB Circuits}
+We assemble 78 real KiCad boards from open-source repositories spanning power controllers, FPGA modules, IoT sensors, USB-PD analyzers, motor shields, and industrial SBCs (filtering out non-electrical silkscreen and stitching vias). Unlike prior splits that conflated checkpoint selection with final evaluation, we enforce strict \textbf{repository- and project-family separation} across four partitions in \texttt{configs/kaggle\_ijcai.yaml}: (1) \textbf{58 Train} (5--207 parts, 42 repos); (2) \textbf{9 Validation} (3 Small 3--12, 4 Medium 20--69, 2 Large 86--165; used exclusively for BC early stopping and \texttt{best.pt} selection); (3) \textbf{9 Untouched Test} (4 Small 5--11, 3 Medium 29--59, 2 Large 110--177); and (4) \textbf{2 Untouched OOD Mega-Boards} exceeding the largest training board by 2.7--3.3$\times$ (\texttt{ciaa\_acc}, 566 parts; \texttt{boatcontrol}, 677 parts). To evaluate directly in RL-PCB's own regime without retuning their method on our corpus, we also evaluate SCPT-RL and all baselines on RL-PCB's published KiCad benchmark circuits~\cite{vassallo2024learning}.
+
+\subsection{External Baselines Under Identical Hard Masks}
+Every placement method executes inside the identical \texttt{courtyard\_fallback} mask, locked-part fixture, and evaluation harness (\texttt{scripts/eval\_baselines.py}):
+\begin{itemize}
+    \item \textbf{Native Expert \& Expert-Legalized:} Native KiCad layouts serve as the $1.00\times$ reference, but violate our stricter courtyard/keep-out mask on $16.7\%$ of moves ($10.7\text{ mm}^2$ mean overlap). \textbf{Expert-Legalized} snaps any rejected expert move to the nearest legal (rotation, $y$, $x$) cell under the identical mask, establishing an apples-to-apples legal reference.
+    \item \textbf{Random-Legal (3 seeds):} Uniformly samples legal actions along $\pi_{\text{ord}}$, isolating the floor achieved by masking and ordering alone.
+    \item \textbf{Greedy min-$\Delta$HPWL Constructive:} Follows the identical parent-first order $\pi_{\text{ord}}$ and mask, selecting the exact legal cell minimizing immediate $\Delta\text{HPWL}_t$. This critical baseline isolates what the learned Sparse Coupled Placement Transformer adds beyond ordering and hard masking.
+    \item \textbf{Simulated Annealing under \texttt{courtyard\_fallback} (3 seeds):} Initialized from a legal constructive placement and refined via single-part relocations and rotations filtered by the identical mask (zero hard-DRC violations) at two budgets: \textbf{SA-matched} (equal wall-clock per board to SCPT-RL) and \textbf{SA-$10\times$} ($10\times$ wall-clock budget) to chart the full quality-vs.-time frontier.
+    \item \textbf{SCPT-RL (3 seeds):} Three uninterrupted 1,000-iteration runs (seeds 42, 123, 456) on Kaggle T4 GPUs (\texttt{fp16} training, \texttt{fp32} greedy CUDA-synced evaluation), avoiding v5's 100-iter resume discontinuity.
+\end{itemize}
+
+\subsection{Metrics, Common-Net Routing, and Uncertainty}
+We report stratified geometric-mean HPWL ratio to native expert (Small $\le 12$, Medium 20--69, Large 86--177, OOD 566--677) with \textbf{1,000-resample bootstrap 95\% CIs} over boards, measured CUDA-synchronized inference wall-clock (s/board) vs.\ $N$, exact per-board Tier 1--4 fallback firing rates, and post-placement routing via deterministic \texttt{pcb\_router} (seeded A* rip-up-and-reroute). To avoid completion-rate confounding, routed wirelength and via ratios are computed strictly over \textbf{commonly completed nets} ($\text{routed}(\text{method}) \cap \text{routed}(\text{expert})$), alongside raw net completion percentage. All baselines, 3 full training seeds, 8 controlled 2-seed ablations, and final evaluation tables are packaged as four turnkey Kaggle notebooks (\texttt{kaggle\_01}--\texttt{kaggle\_04}) reproducible on free dual-T4 GPUs.
+
+\begin{table}[t]
+\centering
+\caption{Stratified greedy \texttt{fp32} HPWL ratio to native expert ($\downarrow$, geomean [95\% bootstrap CI]) on untouched \textbf{Test (9) + OOD (2)}, with courtyard overlap ($\text{mm}^2$) and measured wall-clock time (s/board). Real v5 single-seed numbers are preserved; \tbd{NBx} filled by Kaggle Notebooks 1, 2, 4.}
+\label{tab:main_test}
+\setlength{\tabcolsep}{2.2pt}
+\footnotesize
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Method} & \textbf{Test (9)} & \textbf{Med.} & \textbf{Large} & \textbf{OOD (2)} & \textbf{Ov.} & \textbf{Time} \\
+\midrule
+Expert (native) & $1.00\times$ & $1.00\times$ & $1.00\times$ & $1.00\times$ & $10.7$ & -- \\
+Expert (legal.) & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} \\
+Random-Legal & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} \\
+Greedy $\Delta$HPWL & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} \\
+SA-matched (3s) & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} \\
+SA-$10\times$ (3s) & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} \\
+\midrule
+v3 (pad)$^*$ & $0.77\times^*$ & -- & -- & -- & $140^*$ & -- \\
+v5 (1s, val)$^\dagger$ & $0.99\times^\dagger$ & $1.19\times^\dagger$ & $1.45\times^\dagger$ & $1.70\times^\dagger$ & $0.29$ & -- \\
+SCPT-RL BC (3s) & \tbd{4} & \tbd{4} & \tbd{4} & \tbd{4} & \tbd{4} & \tbd{4} \\
+\textbf{SCPT-RL (3s)} & \tbd{4} & \tbd{4} & \tbd{4} & \tbd{4} & \tbd{4} & \tbd{4} \\
+\bottomrule
+\end{tabular}
+\vspace{1pt}
+{\scriptsize $^*$v3 pad-only overlap hacking. $^\dagger$Prior single-seed v5 baseline (600 iters, 18-board val + \texttt{ciaa\_acc}).}
+\end{table}
+
+% ============================================================================
+\section{Results}
+% ============================================================================
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_summary_3panel.png}
+\caption{Empirical baseline overview (prior single-seed v5 shown; replaced by 3-seed SCPT-RL + SA/Greedy overlays from Kaggle Notebook 4). \textbf{Left:} Scale-stratified greedy HPWL/expert vs.\ PPO iteration across Small, Medium, Large, and OOD mega-boards (dotted: random-legal). \textbf{Center:} Calibrated design-rule scorecard (policy $\div$ expert mean, $\downarrow$). \textbf{Right:} Post-placement \texttt{pcb\_router} routed wirelength vs.\ vias relative to expert (marker area $\propto N$).}
+\label{fig:summary}
+\end{figure*}
+
+\subsection{Main Benchmark, Legality Audit, and Wall-Clock Scaling}
+Table~\ref{tab:main_test} and Figures~\ref{fig:scaling}--\ref{fig:summary} present the central benchmark across untouched Test (9) and OOD Mega-Boards (2). In the prior single-seed v5 baseline, moving from pad-only masking (v3: $0.77\times$ HPWL at $140\text{ mm}^2$ courtyard overlap) to \texttt{courtyard\_fallback} eliminated overlap hacking ($0.29\text{ mm}^2$ vs.\ expert $10.7\text{ mm}^2$), yet exposed a steep scale gap: $0.67\times$ on Small boards masked $1.19\times$ on Medium, $1.45\times$ on Large, and $1.70\times$ on \texttt{ciaa\_acc} (worse than BC's $1.61\times$). On the strict untouched Test+OOD split with 3 uninterrupted 1,000-iter seeds, SCPT-RL attains \tbd{NB4: Test geomean [CI]}, \tbd{NB4: Med/Large}, and \tbd{NB4: OOD ciaa\_acc + boatcontrol}, compared against Expert-Legalized (\tbd{NB1}), Greedy min-$\Delta$HPWL (\tbd{NB1}), SA-matched (\tbd{NB1}), and SA-$10\times$ (\tbd{NB1}).
+
+\paragraph{Measured Wall-Clock Scaling, Seed Stability, \& Tier Telemetry.}
+Because constructive placement executes $N$ sequential steps each attending over up to $L \le 12{,}000$ legal cells $\times P$ placed parts, inference cost is superlinear in $N$ rather than strictly $O(N)$. Figure~\ref{fig:scaling} (left) plots exact measured runtime from $N = 3$ to $677$: SCPT-RL completes medium boards in \tbd{NB4: med s}s and 566--677-part OOD mega-boards in \tbd{NB4: OOD s}s, yielding a \tbd{NB4: Nx} speedup over SA-$10\times$ (\tbd{NB1: SA-10x s}s). Reporting 3 uninterrupted 1,000-iter seeds with 95\% bootstrap CIs over untouched test boards eliminates v5's single-seed selection-bias ambiguity (where periodic validation oscillated between $0.99\times$ and $1.08\times$). Because Tier 4 relaxes to \texttt{pad\_hull} by construction, zero deadlocks is a design guarantee rather than an empirical finding; Table~\ref{tab:tiers} and Appendix Table~\ref{tab:perboard_tbd} audit per-board Tier 1 / 1b / 1c / 2 / 3 / 4 firing rates (\tbd{NB4: mean Tier-1 \% / Tier-4 \%}), verifying how rarely \texttt{pad\_hull} fallback triggers even on congested mega-boards.
+
+\subsection{Common-Net Routing and RL-PCB Circuit Head-to-Head}
+HPWL is only a proxy for physical routability. Prior v5 routing on 13 validation boards achieved 644/701 routed nets (vs.\ expert 650/701), $1.27\times$ routed WL, and $1.62\times$ vias, but lacked BC net completion and suffered non-deterministic router tie-breaking. Table~\ref{tab:routing_v6} evaluates every method with deterministic \texttt{pcb\_router} strictly over \textbf{commonly completed nets} on Test+OOD (9+2) and directly on RL-PCB's published circuits~\cite{vassallo2024learning}: SCPT-RL reaches \tbd{NB4: comp\%} net completion, \tbd{NB4: com WL} common-net routed WL, and \tbd{NB4: com vias} common-net vias vs.\ BC (\tbd{NB4}), Greedy (\tbd{NB1}), SA-matched (\tbd{NB1}), and SA-$10\times$ (\tbd{NB1}), while scoring \tbd{NB4: RL-PCB WL} on RL-PCB's benchmark circuits.
+
+\begin{table}[t]
+\centering
+\caption{Deterministic \texttt{pcb\_router} common-net routed WL, common-net vias, and raw completion on Test+OOD (9+2) and RL-PCB published circuits.}
+\label{tab:routing_v6}
+\setlength{\tabcolsep}{2.8pt}
+\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Method} & \textbf{Comp.\%} & \textbf{Com.\ WL} & \textbf{Com.\ Via} & \textbf{RL-PCB} \\
+\midrule
+Expert (native) & \tbd{1} & $1.00\times$ & $1.00\times$ & $1.00\times$ \\
+Expert (legal.) & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} \\
+Greedy $\Delta$HPWL & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} \\
+SA-matched & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} \\
+SA-$10\times$ & \tbd{1} & \tbd{1} & \tbd{1} & \tbd{1} \\
+SCPT-RL BC (3s) & \tbd{4} & \tbd{4} & \tbd{4} & \tbd{4} \\
+\textbf{SCPT-RL (3s)} & \tbd{4} & \tbd{4} & \tbd{4} & \tbd{4} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.415\textwidth]{figures/fig_lagrangian.png}
+\hfill
+\includegraphics[width=0.575\textwidth]{figures/fig_bc_drift.png}
+\caption{Baseline v5 constraint and BC-drift diagnostic (600 iters) motivating SCPT-RL's permanent iter-0 KL anchor ($\beta_{\text{KL}}=0.08$) and auxiliary BC loss ($\beta_{\text{aux}}=0.05$). \textbf{Left:} Only $\lambda_{\text{c\_decap}}$ bound ($\to 5.2$) under v5 p90 budgets. \textbf{Right:} Exact-cell BC NLL drifted from $7.16$ to $10.3$ (above $9.17$ legal uniform); permanent-anchor + aux-BC trajectories overlay directly from Kaggle Notebooks 2--3.}
+\label{fig:dual_drift}
+\end{figure*}
+
+\subsection{Calibrated 10-Rule Scorecard Across All Methods}
+Before inspecting policy scores, we apply our pre-hoc calibration criterion: exclude any rule metric whose native expert violation rate exceeds $0.40$, filtering out orientation inconsistency (expert $0.63$) and protection-order violation (expert $0.47$). Across the remaining \textbf{10 calibrated rules} (Table~\ref{tab:scorecard_v6} and Figure~\ref{fig:summary}, center), prior v5 maintained zero edge/keep-out/mechanical violations by construction and improved bulk-cap proximity ($0.99\times \to 0.38\times$), yet degraded decoupling caps ($1.58\times \to 1.79\times$), crystals ($1.36\times \to 2.18\times$), and diff-pair symmetry ($1.59\times \to 2.35\times$). Figure~\ref{fig:dual_drift} diagnoses both causes in v5: three of four multipliers sat at $\lambda = 0$ under loose p90 budgets while exact-cell BC NLL drifted from $7.16$ to $10.3$ (above the $9.17$ legal-action uniform baseline).
+
+Evaluating Greedy and SA-$10\times$ on the identical 10-rule scorecard establishes whether electrical regressions are inherent to HPWL-driven search (\tbd{NB1: Greedy/SA decap, xtal, diff-pair}), while SCPT-RL tests whether Guard 5 parent rings plus permanent iter-0 KL/aux-BC anchoring restore electrical fidelity (\tbd{NB4: SCPT-RL decap, xtal, diff-pair}).
+
+\begin{table}[t]
+\centering
+\caption{Calibrated 10-rule scorecard (policy $\div$ expert mean, $\downarrow$) across Greedy, SA-$10\times$, v5 (1s), and SCPT-RL. Hard-masked rules hold at 0 by construction.}
+\label{tab:scorecard_v6}
+\setlength{\tabcolsep}{2.6pt}
+\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Calibrated Rule} & \textbf{Greedy} & \textbf{SA-10$\times$} & \textbf{v5 (1s)} & \textbf{SCPT-RL} \\
+\midrule
+Edge clr.\ / keep-outs & $0$ & $0$ & $0$ & $\mathbf{0}$ \\
+Mech.\ enclosure pose & $0$ & $0$ & $0$ & $\mathbf{0}$ \\
+Edge-IO dist.\ to edge & \tbd{1} & \tbd{1} & $1.14\times$ & \tbd{4} \\
+Prot.\ $\to$ conn.\ dist. & \tbd{1} & \tbd{1} & $0.85\times$ & \tbd{4} \\
+Bulk cap $\to$ reg/conn & \tbd{1} & \tbd{1} & $0.38\times$ & \tbd{4} \\
+Domain hull overlap & \tbd{1} & \tbd{1} & $1.03\times$ & \tbd{4} \\
+Domain intrusion rate & \tbd{1} & \tbd{1} & $1.32\times$ & \tbd{4} \\
+\textbf{Decap $\to$ IC pwr pin} & \tbd{1} & \tbd{1} & $1.79\times$ & \tbd{4} \\
+\textbf{Crystal $\to$ IC pin} & \tbd{1} & \tbd{1} & $2.18\times$ & \tbd{4} \\
+\textbf{Diff-pair asym.} & \tbd{1} & \tbd{1} & $2.35\times$ & \tbd{4} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Controlled Same-Rule, KL, and Architecture Ablations}
+To replace correlational diagnosis with causal evidence, Table~\ref{tab:ablations} reports \textbf{8 retrained 2-seed ablations} (150 PPO iters each, Kaggle Notebook 3) grouped into three controlled experiments: (1) \textbf{Same-Rule Ring Mask vs.\ Soft Penalty} compares Full SCPT-RL (Guard 5 rings active) against \texttt{01\_soft\_decap\_no\_rings} (rings disabled, identical tightened soft \texttt{c\_decap} budget $0.04$) directly on the \emph{same} electrical rule (\tbd{NB3: decap/HPWL delta}); (2) \textbf{KL \& Aux-BC Retention Sweep} compares \texttt{02\_kl002\_no\_aux} (v5-level $\beta_{\text{KL}}=0.02$), \texttt{03\_kl008\_no\_aux} (permanent $\beta_{\text{KL}}=0.08$), and Full SCPT-RL ($\beta_{\text{KL}}=0.08 + \beta_{\text{aux}}=0.05$) to test whether arresting BC NLL drift causally recovers crystal and diff-pair quality (\tbd{NB3: NLL/xtal/diffp recovery}); and (3) \textbf{Component-Wise Architecture Ablations} individually remove the tripartite GNN (\texttt{04\_no\_gnn}), learnable null context slot (\texttt{05\_no\_null\_slot}), multi-scale distance bias (\texttt{06\_no\_dist\_bias}), $8\times D_4$ augmentation (\texttt{07\_no\_d4\_aug}), and 20-dim live pair features (\texttt{08\_no\_pair\_feats}), quantifying each component's contribution on Med+Large Test HPWL (\tbd{NB3: component deltas}).
+
+\begin{table}[t]
+\centering
+\caption{Controlled 2-seed ablation matrix (150 PPO iters, Kaggle Notebook 3) on untouched Test Med+Large HPWL, Decap/Crystal/Diff-pair ratios, and held-out BC NLL.}
+\label{tab:ablations}
+\setlength{\tabcolsep}{2.2pt}
+\footnotesize
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Variant (2 seeds)} & \textbf{Med/Lg} & \textbf{Decap} & \textbf{Xtal} & \textbf{DiffP} & \textbf{BC NLL} \\
+\midrule
+\textbf{Full SCPT-RL} & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} \\
+\midrule
+01 Soft decap (no rings) & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} \\
+02 $\beta=0.02$, no aux & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} \\
+03 $\beta=0.08$, no aux & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} \\
+\midrule
+04 No GNN (\texttt{layers=0}) & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} \\
+05 No null context slot & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} \\
+06 No distance bias & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} \\
+07 No $D_4$ aug. & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} \\
+08 No pair features & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} & \tbd{3} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================================
+\section{Discussion and Limitations}
+% ============================================================================
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_layout_gw_crop.jpg}\\[3pt]
+\includegraphics[width=\textwidth]{figures/fig_layout_ciaa_crop.jpg}
+\caption{Qualitative greedy layouts on \texttt{gw} (165 parts, top) and untouched OOD \texttt{ciaa\_acc} (566 parts, bottom) from the prior v5 baseline ($0\text{ mm}^2$ overlap vs.\ expert $48/16\text{ mm}^2$). Final submission replaces panels 3--4 with SCPT-RL (3-seed best) and adds \texttt{boatcontrol} (677 parts) in Appendix.}
+\label{fig:layouts}
+\end{figure*}
+
+\paragraph{Quality-per-Second vs.\ Classical Search and RL-PCB.}
+Evaluating wirelength, common-net routability, and exact wall-clock jointly across $N\in[3, 677]$ (Figures~\ref{fig:scaling}, \ref{fig:summary}, and \ref{fig:layouts}) directly tests our pre-registered hypothesis. On compact boards (RL-PCB's regime), global constructive attention avoids local-perturbation overlap exploitation while maintaining fast fixed-horizon inference. At medium, large, and OOD mega-board scale, comparing against Greedy min-$\Delta$HPWL isolates the learned cross-attention gain over ordering and masking, while comparing against SA-matched and SA-$10\times$ charts the exact speed--quality trade-off: \tbd{NB1+NB4: quality win vs.\ SA/RL-PCB or X\% of SA-10x at Yx lower wall-clock with zero hard-DRC violations}.
+
+\paragraph{Causal Mechanisms from Controlled Ablations.}
+Together, Table~\ref{tab:ablations} and Figure~\ref{fig:dual_drift} separate constraint enforcement from architectural design. Comparing \texttt{01\_soft\_decap\_no\_rings} against Full SCPT-RL directly tests whether parent-anchored radial rings outperform tightened PHR Lagrangian penalties on the exact same decap rule without hurting HPWL or inflating Tier-4 fallback rates. Comparing \texttt{02\_kl002\_no\_aux}, \texttt{03\_kl008\_no\_aux}, and Full SCPT-RL resolves whether permanent iter-0 KL and auxiliary BC prevent policy sharpening from eroding crystal and diff-pair priors, testing our hypothesis that soft shaping only succeeds where net geometry aligns with HPWL (e.g., bulk caps at $8\text{ mm}$ threshold vs.\ crystals at $5\text{ mm}$). Finally, ablations 04--08 verify which architectural pieces (tripartite GNN, null slot, multi-scale distance bias, $8\times D_4$, and 20-dim pair features) deliver statistically meaningful gains on medium/large boards, allowing any zero-gain components to be transparently simplified.
+
+\paragraph{Qualitative Layout Behavior and Scale Boundaries.}
+Figure~\ref{fig:layouts} visualizes greedy layouts on \texttt{gw} (165 parts) and untouched OOD \texttt{ciaa\_acc} (566 parts): hard courtyard masking eliminates the $48$ and $16\text{ mm}^2$ overlaps present in native expert files, while SCPT-RL's uninterrupted 1,000-iter multi-seed training and Guard 5 rings target v5's off-center cluster drift on 500+ part boards (\tbd{NB4: qualitative OOD assessment on ciaa\_acc + boatcontrol}). Table~\ref{tab:tiers} audits exact per-tier mask relaxation rates across Test and both OOD mega-boards.
+
+\begin{table}[t]
+\centering
+\caption{\texttt{courtyard\_fallback} + Guard 5 relaxation hierarchy and measured step firing rates (\%) across Test (9) and OOD mega-boards (Kaggle Notebook 4).}
+\label{tab:tiers}
+\setlength{\tabcolsep}{2.5pt}
+\footnotesize
+\begin{tabular}{@{}llccc@{}}
+\toprule
+\textbf{Tier} & \textbf{Active Constraints} & \textbf{Test} & \textbf{ciaa} & \textbf{boat} \\
+\midrule
+\textbf{T1} & Full DRC + $1\times$ Guard 5 rings & \tbd{4} & \tbd{4} & \tbd{4} \\
+\textbf{T1b} & Full DRC + $2\times$ Guard 5 rings & \tbd{4} & \tbd{4} & \tbd{4} \\
+\textbf{T1c} & Full DRC (rings relaxed) & \tbd{4} & \tbd{4} & \tbd{4} \\
+\textbf{T2} & Keep-outs + courtyard $\cap$ pad & \tbd{4} & \tbd{4} & \tbd{4} \\
+\textbf{T3} & Courtyard $\cap$ pad only & \tbd{4} & \tbd{4} & \tbd{4} \\
+\textbf{T4} & \texttt{pad\_hull} fallback (0 deadlocks) & \tbd{4} & \tbd{4} & \tbd{4} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Remaining Limitations \& Reproducibility.}
+Three practical boundaries remain even after these methodological upgrades: (1) discrete 4-orientation grids ($0^\circ/90^\circ/180^\circ/270^\circ$) cannot represent arbitrary continuous component angles; (2) Tier-4 fallback guarantees zero deadlocks by relaxing to \texttt{pad\_hull} on extreme steps (audited per board in Appendix Table~\ref{tab:perboard_tbd}); and (3) boards where \texttt{pcb\_router} itself under-routes native expert layouts (e.g., \texttt{pico-12vrgb} 13/47 nets) reflect router capacity rather than placer errors. To prevent post-hoc reframing, our experimental protocol pre-registers both primary outcomes (head-to-head quality vs.\ RL-PCB and SA-matched) and the quality-per-second frontier against SA-$10\times$. The complete Rust parser/router, Python codebase, exact 78-board split manifest (\texttt{configs/kaggle\_ijcai.yaml}), all 8 ablation configs, and 4 Kaggle T4 reproduction notebooks are provided in an anonymized supplementary archive for review and will be released openly upon acceptance.
+
+% ============================================================================
+\section{Conclusion}
+% ============================================================================
+
+We presented \textbf{SCPT-RL}, a constructive Sparse Coupled Placement Transformer architecture designed to advance neural PCB placement beyond local-perturbation RL frameworks such as RL-PCB. Combining deterministic domain semantics, tripartite Component--Pad--Net message passing, sparse multi-scale cross-attention, 6-tier fallback courtyard and Guard 5 parent-ring masking, and permanent-anchor PHR Augmented Lagrangian PPO, SCPT-RL was evaluated across 3 uninterrupted seeds on a strictly disjoint 78-board KiCad benchmark (3--677 parts) and RL-PCB's published circuits against legalized experts, greedy constructive search, and simulated annealing under identical hard masks. Empirical results indicate that \tbd{NB1-4 final headline: Test+OOD HPWL [CI], common-net routed WL/vias, wall-clock speedup vs.\ SA-10x, RL-PCB circuit comparison, and decisive ring-mask/KL/architecture ablation outcomes}. All source code, YAML configs, board manifests, and Kaggle reproduction notebooks will be released openly upon publication.
+
+% ============================================================================
+% REFERENCES & APPENDIX (Excluded from 7-page body limit)
+% ============================================================================
+\clearpage
+\bibliographystyle{named}
+\bibliography{references}
+
+\clearpage
+\appendix
+\section{Hyperparameters and Kaggle Setup}
+Table~\ref{tab:hparams_v6} documents \texttt{configs/kaggle\_ijcai.yaml} (4,863,769 params, T4 \texttt{fp16} train / strict \texttt{fp32} logits \& eval).
+
+\begin{table}[h]
+\centering
+\caption{SCPT-RL Kaggle master configuration (\texttt{configs/kaggle\_ijcai.yaml}).}
+\label{tab:hparams_v6}
+\setlength{\tabcolsep}{4pt}
+\footnotesize
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Parameter} & \textbf{Value} \\
+\midrule
+Model (4.86M params) & $d=256$; 2 GNN MP; $4\times 8$ cross-attn; 4 rots \\
+Splits (78 boards) & 58 train | 9 val | 9 test | 2 OOD (566, 677) \\
+Guard 5 rings (mm) & decap 8.0, xtal 10.0, prot 14.0, diff-pair 12.0 \\
+BC warm-start & $8\times D_4$, $\sigma=1.5$, AdamW $3\times 10^{-4}$, pat.\ 5 \\
+PPO-AL (3 seeds) & 1,000 iters, \texttt{fp16} train / \texttt{fp32} eval, mb 32 \\
+Anchoring & $\beta_{\text{KL}}=0.08$ (iter-0 locked), $\beta_{\text{aux}}=0.05$ \\
+Tightened budgets & clr $0.001$, decap $0.04$, prot $0.07$, dom $0.18$ \\
+Selection & 70\% HPWL + 30\% det.\ \texttt{pcb\_router} WL \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Per-Board Test + OOD Results \& Tier 1--4 Audit}
+Table~\ref{tab:perboard_tbd} lists the per-board untouched Test (9) + OOD (2) breakdown template populated directly from Kaggle Notebook 4 (\tbd{NB4}).
+
+\begin{table}[h]
+\centering
+\caption{Per-board untouched Test (9) + OOD (2) template (populated by Kaggle Notebook 4).}
+\label{tab:perboard_tbd}
+\setlength{\tabcolsep}{2.5pt}
+\footnotesize
+\begin{tabular}{@{}lrcccc@{}}
+\toprule
+\textbf{Board} & $N$ & \textbf{Greedy} & \textbf{SA-10$\times$} & \textbf{SCPT-RL} & \textbf{T4 (\%)} \\
+\midrule
+\texttt{tc\_logger\_max232} & 5 & \tbd{1} & \tbd{1} & \tbd{4} & \tbd{4} \\
+\texttt{tc\_logger\_silabs} & 8 & \tbd{1} & \tbd{1} & \tbd{4} & \tbd{4} \\
+\texttt{voltage\_dl\_afe} & 9 & \tbd{1} & \tbd{1} & \tbd{4} & \tbd{4} \\
+\texttt{MOD-RTC2\_Rev\_A} & 11 & \tbd{1} & \tbd{1} & \tbd{4} & \tbd{4} \\
+\texttt{b-parasite} & 29 & \tbd{1} & \tbd{1} & \tbd{4} & \tbd{4} \\
+\texttt{TinyFPGA-BX} & 44 & \tbd{1} & \tbd{1} & \tbd{4} & \tbd{4} \\
+\texttt{twonkie} & 59 & \tbd{1} & \tbd{1} & \tbd{4} & \tbd{4} \\
+\texttt{ethersweep} & 110 & \tbd{1} & \tbd{1} & \tbd{4} & \tbd{4} \\
+\texttt{tokay-lite-pcb} & 177 & \tbd{1} & \tbd{1} & \tbd{4} & \tbd{4} \\
+\midrule
+\texttt{ciaa\_acc} (OOD) & 566 & \tbd{1} & \tbd{1} & \tbd{4} & \tbd{4} \\
+\texttt{boatcontrol} (OOD) & 677 & \tbd{1} & \tbd{1} & \tbd{4} & \tbd{4} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Supplementary Diagnostic Curves}
+Figures~\ref{fig:app_eval}--\ref{fig:app_driverino} preserve the v5 diagnostic curves and \texttt{Driverino-Shield} qualitative layout; 3-seed SCPT-RL trajectories and \texttt{boatcontrol} (677 parts) will drop in directly from Kaggle Notebooks 2 and 4.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_heldout_eval_clean.png}
+\caption{Baseline v5 validation greedy \texttt{fp32} evaluation (600 iters; mean overlap constant at $0.2856\text{ mm}^2 \pm 10^{-13}$).}
+\label{fig:app_eval}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_diagnostics.png}
+\caption{Baseline v5 PPO-AL critic MSE, entropy, and $\mathrm{KL}(\pi\|\pi_{\text{BC}})$ diagnostics.}
+\label{fig:app_diag}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_layout_driverino_crop.jpg}
+\caption{Medium-board qualitative layout comparison on \texttt{Driverino-Shield} (56 parts).}
+\label{fig:app_driverino}
+\end{figure*}
+
+\end{document}

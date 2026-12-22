@@ -606,9 +606,9 @@ def build_paper():
     # Page 1 Title & Abstract
     doc.start_page1_title(
         "SCPT-RL: A Sparse Coupled Placement Transformer Architecture\nfor Domain-Aware Printed Circuit Board Placement",
-        "Anonymous Author(s)",
-        "Paper under double-blind review for IJCAI 2027",
-        "anonymous@ijcai2027.org",
+        "Anonymous Authors",
+        "",
+        "",
     )
 
     doc.add_abstract(
@@ -777,7 +777,7 @@ def build_paper():
         indent=0.0,
     )
     doc.add_paragraph(
-        f"<b>Shortened Resumed Run (Full Transparency).</b> Results evaluate commit {tt('b9c7458')} ({tt('configs/expanded.yaml')}, seed 42) on H100 GPUs ({tt('bf16')} train; strict IEEE {tt('fp32')} logits/eval). BC converged at epoch 8 (best val NLL 7.1555 vs. legal uniform 9.17). A runtime disconnection near PPO iter 120 required resuming on a second H100 from {tt('iter_000100.pt')} ({tt('--ppo-only --resume')}) and capping at <b>600 total iterations</b> (~$10.5 compute). At resume, Adam moments reset and the KL reference re-anchored to iter 100 while &#955;{sub('i')} restored from checkpoint. Checkpoint {tt('best.pt')} (iter 350) gates on excess overlap fraction &#8804;0.002 and minimizes validation HPWL geomean."
+        f"<b>Shortened Resumed Run (Full Transparency).</b> Results evaluate our primary training run ({tt('configs/expanded.yaml')}, seed 42) on H100 GPUs ({tt('bf16')} train; strict IEEE {tt('fp32')} logits/eval). BC converged at epoch 8 (best val NLL 7.1555 vs. legal uniform 9.17). A runtime disconnection near PPO iter 120 required resuming on a second H100 from {tt('iter_000100.pt')} ({tt('--ppo-only --resume')}) and capping at <b>600 total iterations</b> (~$10.5 compute). At resume, Adam moments reset and the KL reference re-anchored to iter 100 while &#955;{sub('i')} restored from checkpoint. Checkpoint {tt('best.pt')} (iter 350) gates on excess overlap fraction &#8804;0.002 and minimizes validation HPWL geomean."
     )
     doc.add_paragraph(
         f"<b>Evaluation Suite &amp; Scope.</b> We evaluate greedy {tt('fp32')} HPWL, Rust {tt('pcb_parser')} overlap, 10 calibrated engineering rules (excluding 2 miscalibrated metrics; Section 6.4), and Rust multi-layer routing ({tt('pcb_router')}; 167/168 Python tests and all Rust tests pass, with 1-in-5 flakiness on {tt('PModBoard')}). Baselines cover native experts (violating our mask on 16.7% of moves), uniform random-legal, BC (iter 0), and pad-only SCPT-RL v3. Direct execution of RL-PCB and SA-PCB under our identical mask is deferred to Section 7.3."
@@ -996,11 +996,11 @@ def build_paper():
     doc.new_page()
     doc.add_section("A", "Model and Training Hyperparameters")
     doc.add_paragraph(
-        f"Table A1 details the complete SCPT-RL v5 configuration ({tt('configs/expanded.yaml')}, commit {tt('b9c7458')}) and exact parameter count breakdown (4,863,769 total parameters).",
+        f"Table A1 details the complete SCPT-RL v5 configuration ({tt('configs/expanded.yaml')}) and exact parameter count breakdown (4,863,769 total parameters).",
         indent=0.0,
     )
     doc.add_table(
-        caption=f"<b>Table A1:</b> Complete SCPT-RL v5 configuration ({tt('configs/expanded.yaml')}, commit {tt('b9c7458')}).",
+        caption=f"<b>Table A1:</b> Complete SCPT-RL v5 configuration ({tt('configs/expanded.yaml')}).",
         headers=["Component / Parameter", "Value"],
         col_widths=[103.0, 140.0],
         aligns=[ALIGN_LEFT, ALIGN_LEFT],

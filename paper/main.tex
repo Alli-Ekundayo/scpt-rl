@@ -29,11 +29,7 @@
 \title{SCPT-RL: A Sparse Coupled Placement Transformer Architecture\\for Domain-Aware Printed Circuit Board Placement}
 
 \author{
-Anonymous Author(s)\\
-\affiliations
-Paper under double-blind review for IJCAI 2027\\
-\emails
-anonymous@ijcai2027.org
+Anonymous Authors
 }
 
 \begin{document}
@@ -201,7 +197,7 @@ All code, configs, and board manifests are prepared for anonymized review releas
 Scorecard baselines across all 76 train+val expert boards set budgets at expert p90 for \texttt{c\_decap} ($0.09$, p90 $=0.0914$) and \texttt{c\_protection} ($0.29$, p90 $=0.2938$), with \texttt{c\_clearance} $=0.001$ and \texttt{c\_domain\_sep} $=0.35$ (below expert p90 $=0.55$).
 
 \paragraph{Shortened Resumed Run (Full Transparency).}
-Results evaluate commit \texttt{b9c7458} (\texttt{configs/expanded.yaml}, seed 42) on H100 GPUs (\texttt{bf16} train; strict IEEE \texttt{fp32} logits/eval). BC converged at epoch 8 (best val NLL $7.1555$ vs.\ legal uniform $9.17$). A runtime disconnection near PPO iter 120 required resuming on a second H100 from \texttt{iter\_000100.pt} (\texttt{--ppo-only --resume}) and capping at \textbf{600 total iterations} ($\sim$\$10.5 total compute). At resume, Adam moments reset and the KL reference re-anchored to the iter-100 policy while $\lambda_i$ restored from checkpoint. Checkpoint \texttt{best.pt} (iter 350) gates on excess overlap fraction $\le 0.002$ and minimizes validation HPWL geomean.
+Results evaluate our primary training run (\texttt{configs/expanded.yaml}, seed 42) on H100 GPUs (\texttt{bf16} train; strict IEEE \texttt{fp32} logits/eval). BC converged at epoch 8 (best val NLL $7.1555$ vs.\ legal uniform $9.17$). A runtime disconnection near PPO iter 120 required resuming on a second H100 from \texttt{iter\_000100.pt} (\texttt{--ppo-only --resume}) and capping at \textbf{600 total iterations} ($\sim$\$10.5 total compute). At resume, Adam moments reset and the KL reference re-anchored to the iter-100 policy while $\lambda_i$ restored from checkpoint. Checkpoint \texttt{best.pt} (iter 350) gates on excess overlap fraction $\le 0.002$ and minimizes validation HPWL geomean.
 
 \paragraph{Evaluation Suite \& Scope.}
 We evaluate greedy \texttt{fp32} HPWL, Rust \texttt{pcb\_parser} overlap, 10 calibrated engineering rules (excluding 2 miscalibrated metrics; §\ref{sec:scorecard}), and Rust multi-layer routing (\texttt{pcb\_router}; 167/168 Python tests and all Rust tests pass, with 1-in-5 non-deterministic flakiness on \texttt{PModBoard}). Baselines cover native expert layouts (note: experts violate our mask on 16.7\% of moves), uniform random-legal, BC (iter 0), and pad-only SCPT-RL v3. Direct execution of RL-PCB and SA-PCB under our identical courtyard mask is deferred to §\ref{sec:roadmap}.
@@ -397,11 +393,11 @@ We proposed \textbf{SCPT-RL}, a constructive Sparse Coupled Placement Transforme
 \appendix
 
 \section{Model and Training Hyperparameters}
-Table~\ref{tab:hparams} lists the exact architecture dimensions, parameter counts, BC settings, and PPO-AL hyperparameters for commit \texttt{b9c7458} (\texttt{configs/expanded.yaml}).
+Table~\ref{tab:hparams} lists the exact architecture dimensions, parameter counts, BC settings, and PPO-AL hyperparameters (\texttt{configs/expanded.yaml}).
 
 \begin{table}[h]
 \centering
-\caption{Complete SCPT-RL v5 configuration (\texttt{configs/expanded.yaml}, commit \texttt{b9c7458}). Total parameters: 4,863,769.}
+\caption{Complete SCPT-RL v5 configuration (\texttt{configs/expanded.yaml}). Total parameters: 4,863,769.}
 \label{tab:hparams}
 \setlength{\tabcolsep}{4pt}
 \footnotesize

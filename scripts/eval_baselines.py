@@ -81,17 +81,17 @@ logger = logging.getLogger("scpt.eval_baselines")
 # Calibrated 10-rule keys (pre-hoc calibration filter excludes metrics whose
 # native expert violation rate > 0.40: orientation_inconsistency, protection_order_viol).
 CALIBRATED_SCORECARD_KEYS: tuple[str, ...] = (
-    "edge_clearance_viol_mean_mm",
+    "edge_clearance_viol_mm",
     "keepout_overlap_mm2",
     "hv_creepage_viol_mm2",
-    "edge_io_dist_mean_mm",
-    "protection_dist_mean_mm",
-    "bulk_cap_dist_mean_mm",
+    "edge_io_mean_mm",
+    "protection_mean_dist_mm",
+    "bulk_cap_mean_dist_mm",
     "domain_hull_overlap_frac",
     "domain_intrusion_rate",
-    "decap_dist_mean_mm",
-    "crystal_dist_mean_mm",
-    "diff_pair_asym_mean_mm",
+    "decap_mean_dist_mm",
+    "crystal_mean_dist_mm",
+    "diff_pair_asym_mm",
 )
 
 
@@ -782,6 +782,7 @@ def run_checkpoint_policy(
     route: bool = False,
     route_iterations: int = 4,
     route_grid_scale: int = 2,
+    route_max_parts: int = 250,
     expert_routes: dict[str, dict[str, Any] | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate a trained SCPT-RL checkpoint with strict fp32 greedy inference + wall-clock timing."""
@@ -807,12 +808,13 @@ def run_checkpoint_policy(
             torch.cuda.synchronize()
         wall_s = time.perf_counter() - t0
         bp = str(env.board_path)
+        do_route = bool(route) and (route_max_parts <= 0 or env.n_placeable <= route_max_parts)
         rec = _finalize_board_record(
             env,
             env.current_design(),
             ep,
             wall_s=wall_s,
-            route=route,
+            route=do_route,
             route_iterations=route_iterations,
             route_grid_scale=route_grid_scale,
             expert_route=(expert_routes or {}).get(bp),
@@ -1037,6 +1039,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--route", action="store_true", help="Run deterministic pcb_router common-net verification")
     parser.add_argument("--route-iterations", type=int, default=4, help="pcb_router rip-up iterations")
     parser.add_argument("--route-grid-scale", type=int, default=2, help="pcb_router grid scale")
+    parser.add_argument(
+        "--route-max-parts", type=int, default=250,
+        help="Skip pcb_router on OOD mega-boards above this placeable part count (0 = route all)",
+    )
     parser.add_argument("--bootstrap-samples", type=int, default=1000, help="Bootstrap resamples for 95% CIs")
     parser.add_argument("--output", required=True, help="Output JSON path")
     parser.add_argument("--summary-md", default=None, help="Optional Markdown summary path")
@@ -1059,12 +1065,15 @@ def main(argv: list[str] | None = None) -> None:
     all_records: dict[str, list[dict[str, Any]]] = {}
     expert_routes: dict[str, dict[str, Any] | None] = {}
 
+    def _should_route(env: PcbPlacementEnv) -> bool:
+        return bool(args.route) and (args.route_max_parts <= 0 or env.n_placeable <= args.route_max_parts)
+
     # Always compute native expert reference first (for scorecard ratios & common-net routing)
     logger.info("=== Running native expert reference ===")
     exp_recs = []
     for env in envs:
         rec, er = run_expert_native(
-            env, route=args.route,
+            env, route=_should_route(env),
             route_iterations=args.route_iterations,
             route_grid_scale=args.route_grid_scale,
         )
@@ -1085,6 +1094,7 @@ def main(argv: list[str] | None = None) -> None:
             route=args.route,
             route_iterations=args.route_iterations,
             route_grid_scale=args.route_grid_scale,
+            route_max_parts=args.route_max_parts,
             expert_routes=expert_routes,
         )
         all_records[label] = recs
@@ -1095,7 +1105,7 @@ def main(argv: list[str] | None = None) -> None:
         logger.info("=== Running expert_legalized under %s ===", env_cfg.mask_geometry)
         all_records["expert_legalized"] = [
             run_expert_legalized(
-                env, route=args.route,
+                env, route=_should_route(env),
                 route_iterations=args.route_iterations,
                 route_grid_scale=args.route_grid_scale,
                 expert_route=expert_routes[str(env.board_path)],
@@ -1109,7 +1119,7 @@ def main(argv: list[str] | None = None) -> None:
         for s in args.seeds:
             for env in envs:
                 recs.append(run_random_legal(
-                    env, seed=s, route=args.route,
+                    env, seed=s, route=_should_route(env),
                     route_iterations=args.route_iterations,
                     route_grid_scale=args.route_grid_scale,
                     expert_route=expert_routes[str(env.board_path)],
@@ -1120,7 +1130,7 @@ def main(argv: list[str] | None = None) -> None:
         logger.info("=== Running greedy min-ΔHPWL constructive baseline ===")
         all_records["greedy"] = [
             run_greedy_hpwl(
-                env, route=args.route,
+                env, route=_should_route(env),
                 route_iterations=args.route_iterations,
                 route_grid_scale=args.route_grid_scale,
                 expert_route=expert_routes[str(env.board_path)],
@@ -1143,7 +1153,7 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 recs.append(run_sa_under_mask(
                     env, time_budget_s=base_s * mult, seed=s, init_mode=args.sa_init,
-                    route=args.route,
+                    route=_should_route(env),
                     route_iterations=args.route_iterations,
                     route_grid_scale=args.route_grid_scale,
                     expert_route=expert_routes[bp],

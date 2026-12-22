@@ -1657,7 +1657,7 @@ class PcbPlacementEnv(gym.Env):
             diff_pair_ring_mm=float(getattr(self.cfg, "diff_pair_ring_mm", 12.0)),
             return_tier=True,
         )
-        if self.state.mask_tier_counts is None:
+        if getattr(self.state, "mask_tier_counts", None) is None:
             self.state.mask_tier_counts = {}
         self.state.mask_tier_counts[tier_name] = self.state.mask_tier_counts.get(tier_name, 0) + 1
         return mask
