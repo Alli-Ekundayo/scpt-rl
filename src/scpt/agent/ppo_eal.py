@@ -218,6 +218,8 @@ class RolloutBuffer:
     grid_xys: list[torch.Tensor] = field(default_factory=list)
     # Optional frozen BC reference log-probabilities (CPU float16, shape (L,))
     ref_log_probs: list[torch.Tensor | None] = field(default_factory=list)
+    # Optional per-action normalized ΔHPWL maps (CPU float16, shape (R*L,))
+    hpwl_maps: list[torch.Tensor | None] = field(default_factory=list)
 
     def add(
         self,
@@ -241,6 +243,8 @@ class RolloutBuffer:
         self.action_masks.append(torch.as_tensor(obs["action_mask"]).detach().clone())
         self.grid_xys.append(torch.as_tensor(obs["grid_xy"]).detach().clone())
         self.ref_log_probs.append(ref_log_prob.detach().cpu() if ref_log_prob is not None else None)
+        hm = obs.get("hpwl_map")
+        self.hpwl_maps.append(hm.detach().cpu() if torch.is_tensor(hm) else None)
 
     def clear(self) -> None:
         self.obs_list.clear()
@@ -253,6 +257,7 @@ class RolloutBuffer:
         self.action_masks.clear()
         self.grid_xys.clear()
         self.ref_log_probs.clear()
+        self.hpwl_maps.clear()
 
     def __len__(self) -> int:
         return len(self.rewards)
@@ -572,9 +577,15 @@ class PPOEALTrainer:
         """Sample an action from the policy. Returns (action_int, log_prob)."""
         z_star, Z_placed, F_pair, grid_xy, action_mask = self._get_policy_inputs(obs)
         placed_xy = self._get_placed_xy(obs, Z_placed.shape[0])
+        hpwl_map = obs.get("hpwl_map")
+        if hpwl_map is not None:
+            hpwl_map = torch.as_tensor(hpwl_map, dtype=torch.float32, device=self.device)
 
         with get_autocast_context(self.device, self.precision):
-            logits = self.policy(z_star, Z_placed, F_pair, grid_xy, action_mask, placed_xy=placed_xy)
+            logits = self.policy(
+                z_star, Z_placed, F_pair, grid_xy, action_mask,
+                placed_xy=placed_xy, hpwl_map=hpwl_map,
+            )
         logits = logits.float()
         if torch.isneginf(logits).all():
             # Infeasible state: all actions masked to -inf.
@@ -614,7 +625,13 @@ class PPOEALTrainer:
             else:
                 z_star, Z_placed, F_pair, grid_xy, action_mask = self._get_policy_inputs(obs)
             placed_xy = self._get_placed_xy(obs, Z_placed.shape[0])
-            logits = self._ref_policy(z_star, Z_placed, F_pair, grid_xy, action_mask, placed_xy=placed_xy)
+            hpwl_map = obs.get("hpwl_map")
+            if hpwl_map is not None:
+                hpwl_map = torch.as_tensor(hpwl_map, dtype=torch.float32, device=self.device)
+            logits = self._ref_policy(
+                z_star, Z_placed, F_pair, grid_xy, action_mask,
+                placed_xy=placed_xy, hpwl_map=hpwl_map,
+            )
         logits = logits.float()
         if torch.isneginf(logits).all():
             logits = torch.zeros_like(logits)
@@ -720,7 +737,7 @@ class PPOEALTrainer:
                 logger.debug("build_pair_features failed: %s", exc)
 
             # Store compact CPU tensors (node_features + edge_index enable live encoder gradients)
-            return {
+            out_obs: dict[str, Any] = {
                 "active_idx": active_idx,
                 "placed_indices": placed_indices,
                 "node_features": {k: v.cpu() for k, v in node_features.items()},
@@ -736,6 +753,10 @@ class PPOEALTrainer:
                 "placed_xy": placed_positions_xy(design, placed_indices),
                 "placed_comp_indices": prepared["placed_comp_indices"].cpu(),
             }
+            if getattr(self.policy, "use_hpwl_potential", False) and hasattr(env, "compute_current_hpwl_map"):
+                hm = env.compute_current_hpwl_map(obs["action_mask"])
+                out_obs["hpwl_map"] = torch.from_numpy(hm).to(torch.float16)
+            return out_obs
         else:
             # No design data available, fall back to storing tensors on CPU
             return {k: v.cpu() if torch.is_tensor(v) else v for k, v in prepared.items()}
@@ -1097,7 +1118,12 @@ class PPOEALTrainer:
                 batch_critic_ctx = []
                 batch_placed_xy = []
                 batch_ref_lps = []
+                batch_hpwl_maps = []
                 have_ref_lp = self.kl_coef > 0.0 and len(self.buffer.ref_log_probs) == T
+                have_hpwl_map = (
+                    getattr(self.policy, "use_hpwl_potential", False)
+                    and len(self.buffer.hpwl_maps) == T
+                )
                 max_P = 0
                 
                 for i_tensor in idx:
@@ -1161,6 +1187,12 @@ class PPOEALTrainer:
                             have_ref_lp = False
                         else:
                             batch_ref_lps.append(rlp.to(device=self.device, dtype=torch.float32))
+                    if have_hpwl_map:
+                        hm = self.buffer.hpwl_maps[i]
+                        if hm is None:
+                            have_hpwl_map = False
+                        else:
+                            batch_hpwl_maps.append(hm.to(device=self.device, dtype=torch.float32))
                 
                 # Stack fixed-size tensors
                 z_star_batch = torch.stack(batch_z_stars)
@@ -1206,11 +1238,16 @@ class PPOEALTrainer:
                     Z_placed_batch = torch.zeros(batch_size, 0, self.cfg.d, device=self.device)
                     F_pair_batch = torch.zeros(batch_size, 0, self.cfg.pair_dim, device=self.device)
                 
+                hpwl_map_batch = (
+                    torch.stack(batch_hpwl_maps)
+                    if (have_hpwl_map and len(batch_hpwl_maps) == batch_size)
+                    else None
+                )
                 # ---- Batched policy forward (AMP autocast -> fp32 logits/losses) ----
                 with get_autocast_context(self.device, self.precision):
                     logits = self.policy(z_star_batch, Z_placed_batch, F_pair_batch,
                                          grid_xy_batch, mask_batch, kv_mask=kv_mask_batch,
-                                         placed_xy=placed_xy_batch)
+                                         placed_xy=placed_xy_batch, hpwl_map=hpwl_map_batch)
                 logits = logits.float()
                 if torch.isneginf(logits).all(dim=-1).any():
                     infeasible_rows = torch.isneginf(logits).all(dim=-1, keepdim=True)

@@ -80,6 +80,7 @@ def _build_and_load(ckpt_path: str, cfg: SimpleNamespace):
         use_null_slot = bool(ckpt_cfg_dict.get("model", {}).get("use_null_slot", getattr(cfg.model, "use_null_slot", True)))
         use_distance_bias = bool(ckpt_cfg_dict.get("model", {}).get("use_distance_bias", getattr(cfg.model, "use_distance_bias", True)))
         use_pair_features = bool(ckpt_cfg_dict.get("model", {}).get("use_pair_features", getattr(cfg.model, "use_pair_features", True)))
+        use_hpwl_potential = bool(ckpt_cfg_dict.get("model", {}).get("use_hpwl_potential", False))
         n_rotations = max(1, int(ckpt_cfg_dict.get("env", {}).get("n_rotations", getattr(cfg.env, "n_rotations", 1))))
         constraint_names = ckpt_cfg_dict.get("ppo", {}).get("constraint_names", list(cfg.ppo.constraint_names))
     else:
@@ -92,13 +93,18 @@ def _build_and_load(ckpt_path: str, cfg: SimpleNamespace):
         use_null_slot = bool(getattr(cfg.model, "use_null_slot", True))
         use_distance_bias = bool(getattr(cfg.model, "use_distance_bias", True))
         use_pair_features = bool(getattr(cfg.model, "use_pair_features", True))
+        use_hpwl_potential = bool(getattr(cfg.model, "use_hpwl_potential", False))
         n_rotations = max(1, int(getattr(cfg.env, "n_rotations", 1)))
         constraint_names = list(cfg.ppo.constraint_names)
 
-    # Infer n_rotations from logit_head shape when loading legacy checkpoints.
+    # Infer n_rotations & use_hpwl_potential from state_dict keys when loading checkpoints.
     pol_sd = ckpt.get("policy_state", {})
     if "logit_head.weight" in pol_sd:
         n_rotations = int(pol_sd["logit_head.weight"].shape[0])
+    if "hpwl_beta_head.weight" in pol_sd:
+        use_hpwl_potential = True
+    elif pol_sd and "hpwl_beta_head.weight" not in pol_sd:
+        use_hpwl_potential = False
 
     # Infer encoder MP layers from checkpoint keys if absent in cfg.
     enc_sd = ckpt.get("encoder_state", {})
@@ -126,6 +132,7 @@ def _build_and_load(ckpt_path: str, cfg: SimpleNamespace):
         use_null_slot=use_null_slot,
         use_distance_bias=use_distance_bias,
         use_pair_features=use_pair_features,
+        use_hpwl_potential=use_hpwl_potential,
     ).to(device)
     value_heads = ValueHeads(d=model_d, constraint_names=constraint_names).to(device)
 
@@ -183,6 +190,7 @@ def eval_bc_details(
             crystal_ring_mm=float(getattr(cfg.env, "crystal_ring_mm", 10.0)),
             protection_ring_mm=float(getattr(cfg.env, "protection_ring_mm", 14.0)),
             diff_pair_ring_mm=float(getattr(cfg.env, "diff_pair_ring_mm", 12.0)),
+            use_hpwl_potential=bool(getattr(policy, "use_hpwl_potential", False)),
             d=model_d,
             pair_dim=model_pair_dim,
             epochs=1,

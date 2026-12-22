@@ -59,6 +59,7 @@ ABLATION_BATCHES: dict[str, list[str]] = {
     "batch2": ["03_kl008_no_aux", "04_no_gnn"],
     "batch3": ["05_no_null_slot", "06_no_dist_bias"],
     "batch4": ["07_no_d4_aug", "08_no_pair_feats"],
+    "batch5": ["09_no_hpwl_potential"],
 }
 ALL_ABLATIONS: list[str] = [a for batch in ABLATION_BATCHES.values() for a in batch]
 ABLATION_SEEDS = [42, 123]

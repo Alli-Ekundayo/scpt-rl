@@ -101,6 +101,7 @@ model:
   use_null_slot: true
   use_distance_bias: false
   use_pair_features: true
+  use_hpwl_potential: true
 bc:
   board_paths:
   - dataset/base_raw/PModBoard.kicad_pcb
@@ -179,6 +180,7 @@ bc:
   spatial_label_sigma_cells: 1.5
   patience: 5
   max_steps_per_board_per_epoch: 64
+  enforce_parent_rings: false
 eval:
   max_excess_overlap_frac: 0.002
   route_eval: false
@@ -214,8 +216,8 @@ ppo:
   critic_lr: 0.0003
   constraint_critic_lr: 0.0001
   critic_warmup_iters: 12
-  kl_coef: 0.08
-  bc_aux_coef: 0.05
+  kl_coef: 0.02
+  bc_aux_coef: 0.0
   bc_aux_batch_size: 8
   normalize_loss_by_lambda: false
   epochs: 3
@@ -233,12 +235,12 @@ ppo:
     c_protection: 0.07
     c_domain_sep: 0.18
   dual_alpha:
-    c_clearance: 1.0
-    c_decap: 0.5
-    c_protection: 0.5
-    c_domain_sep: 0.5
+    c_clearance: 0.5
+    c_decap: 0.15
+    c_protection: 0.15
+    c_domain_sep: 0.15
   dual_ema_decay: 0.9
-  dual_max_lambda: 15.0
+  dual_max_lambda: 2.5
   eval_interval: 50
   checkpoint_interval: 50
   log_interval: 10

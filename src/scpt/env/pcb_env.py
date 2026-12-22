@@ -16,6 +16,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,97 @@ def rotation_angles(n_rotations: int) -> tuple[float, ...]:
         return (0.0,)
     step = 360.0 / float(r)
     return tuple(i * step for i in range(r))
+
+
+def compute_action_hpwl_map(
+    bounds: dict,
+    H: int,
+    W: int,
+    res: float,
+    n_rotations: int,
+    action_mask: np.ndarray,
+    comp_net_pads: list[tuple[int, float, float]],
+    net_bbox: list[list[float]],
+    *,
+    max_norm_val: float = 10.0,
+) -> np.ndarray:
+    """Vectorized normalized exact incremental partial-HPWL over all legal actions.
+
+    Returns a float32 array of shape ``(n_rotations * H * W,)`` where:
+      - Legal actions hold ``clip((ΔHPWL(r, y, x) - min_legal) / board_diag, 0, max_norm_val)``.
+        Thus the best 1-step wirelength action has potential 0.0, and the scale is
+        strictly board-size-invariant and D4-equivariant.
+      - Illegal actions (and all actions when no connected nets are already placed)
+        hold 0.0.
+    """
+    n_cells = H * W
+    out = np.zeros(n_rotations * n_cells, dtype=np.float32)
+    mask_arr = np.asarray(action_mask)
+    legal_flat = np.flatnonzero(mask_arr > 0.5)
+    if legal_flat.size <= 1 or not comp_net_pads:
+        return out
+
+    net_pads: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    for net_idx, lx, ly in comp_net_pads:
+        net_pads[net_idx].append((lx, ly))
+
+    bx, by = float(bounds["x"]), float(bounds["y"])
+    board_diag = max(math.hypot(float(bounds["w"]), float(bounds["h"])), 1.0)
+    angles = rotation_angles(n_rotations)
+    rot_cos = np.array([math.cos(math.radians(-deg)) for deg in angles], dtype=np.float64)
+    rot_sin = np.array([math.sin(math.radians(-deg)) for deg in angles], dtype=np.float64)
+
+    rot_ids = legal_flat // n_cells
+    cell_ids = legal_flat % n_cells
+    cy = cell_ids // W
+    cx = cell_ids % W
+    cand_x = bx + (cx.astype(np.float64) + 0.5) * float(res)
+    cand_y = by + (cy.astype(np.float64) + 0.5) * float(res)
+    c_arr = rot_cos[rot_ids]
+    s_arr = rot_sin[rot_ids]
+
+    delta_hpwl = np.zeros(legal_flat.size, dtype=np.float64)
+    has_connected = False
+
+    for net_idx, local_pads in net_pads.items():
+        if net_idx < 0 or net_idx >= len(net_bbox):
+            continue
+        nb = net_bbox[net_idx]
+        existing_cnt = nb[4]
+        if existing_cnt == 0.0 and len(local_pads) < 2:
+            continue
+        has_connected = True
+        if existing_cnt > 0.0:
+            cur_x0, cur_x1, cur_y0, cur_y1 = nb[0], nb[1], nb[2], nb[3]
+            old_hpwl = (cur_x1 - cur_x0) + (cur_y1 - cur_y0) if existing_cnt >= 2.0 else 0.0
+            nx0 = np.full(legal_flat.size, cur_x0, dtype=np.float64)
+            nx1 = np.full(legal_flat.size, cur_x1, dtype=np.float64)
+            ny0 = np.full(legal_flat.size, cur_y0, dtype=np.float64)
+            ny1 = np.full(legal_flat.size, cur_y1, dtype=np.float64)
+        else:
+            old_hpwl = 0.0
+            nx0 = np.full(legal_flat.size, np.inf, dtype=np.float64)
+            nx1 = np.full(legal_flat.size, -np.inf, dtype=np.float64)
+            ny0 = np.full(legal_flat.size, np.inf, dtype=np.float64)
+            ny1 = np.full(legal_flat.size, -np.inf, dtype=np.float64)
+
+        for lx, ly in local_pads:
+            wx = cand_x + (lx * c_arr - ly * s_arr)
+            wy = cand_y + (lx * s_arr + ly * c_arr)
+            np.minimum(nx0, wx, out=nx0)
+            np.maximum(nx1, wx, out=nx1)
+            np.minimum(ny0, wy, out=ny0)
+            np.maximum(ny1, wy, out=ny1)
+
+        delta_hpwl += ((nx1 - nx0) + (ny1 - ny0)) - old_hpwl
+
+    if not has_connected:
+        return out
+
+    min_val = float(delta_hpwl.min())
+    norm = np.clip((delta_hpwl - min_val) / board_diag, 0.0, float(max_norm_val))
+    out[legal_flat] = norm.astype(np.float32)
+    return out
 
 
 def encode_action(cell_y: int, cell_x: int, rot_idx: int, H: int, W: int) -> int:
@@ -1371,6 +1463,28 @@ class PcbPlacementEnv(gym.Env):
 
     def current_semantics(self) -> DesignSemantics | None:
         return getattr(self, "_semantics", None)
+
+    def compute_current_hpwl_map(self, action_mask: np.ndarray) -> np.ndarray:
+        """Compute normalized per-action exact ΔHPWL map for the active component."""
+        st = self.state
+        if (
+            st is None
+            or st.step_idx >= len(st.placement_order)
+            or st.net_bbox is None
+            or not getattr(self, "_comp_net_pads", None)
+        ):
+            return np.zeros(self.n_rotations * self.H * self.W, dtype=np.float32)
+        active_idx = st.placement_order[st.step_idx]
+        return compute_action_hpwl_map(
+            st.design["board"]["bounds"],
+            st.H,
+            st.W,
+            float(self.grid_resolution_mm),
+            self.n_rotations,
+            action_mask,
+            self._comp_net_pads[active_idx],
+            st.net_bbox,
+        )
 
     # ------------------------------------------------------------------
     # Internals

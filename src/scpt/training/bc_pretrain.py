@@ -220,6 +220,8 @@ class BCDataset:
         """Build one BC episode from an already-loaded (and optionally augmented) design dict."""
         import numpy as np
         from scpt.env.pcb_env import (
+            _rotate_xy,
+            compute_action_hpwl_map,
             compute_action_mask,
             effective_grid_resolution,
             encode_action,
@@ -299,9 +301,46 @@ class BCDataset:
         crystal_ring_mm = float(getattr(self.cfg, "crystal_ring_mm", 10.0))
         protection_ring_mm = float(getattr(self.cfg, "protection_ring_mm", 14.0))
         diff_pair_ring_mm = float(getattr(self.cfg, "diff_pair_ring_mm", 12.0))
+        use_hpwl_potential = bool(getattr(self.cfg, "use_hpwl_potential", False))
         n_skipped = 0
         n_unmasked_expert = 0
         edge_index = build_graph_edges(design)
+
+        comp_net_pads: list[list[tuple[int, float, float]]] = []
+        net_bbox: list[list[float]] = []
+        if use_hpwl_potential:
+            nets = design.get("nets", [])
+            comp_net_pads = [[] for _ in range(len(components))]
+            for net_idx, net in enumerate(nets):
+                for pr in net.get("pads", []):
+                    if not isinstance(pr, (list, tuple)) or len(pr) < 2:
+                        continue
+                    ci, pi = int(pr[0]), int(pr[1])
+                    if 0 <= ci < len(components):
+                        pads = components[ci].get("footprint", {}).get("pads", [])
+                        if 0 <= pi < len(pads):
+                            lp = pads[pi].get("local_pos", (0.0, 0.0))
+                            comp_net_pads[ci].append((net_idx, float(lp[0]), float(lp[1])))
+            net_bbox = [[float("inf"), float("-inf"), float("inf"), float("-inf"), 0.0] for _ in range(len(nets))]
+
+        def _update_net_bbox(ci: int, pos_dict: dict) -> None:
+            if not use_hpwl_potential or ci >= len(comp_net_pads):
+                return
+            px, py = float(pos_dict["position"][0]), float(pos_dict["position"][1])
+            rot = float(pos_dict.get("rotation_deg", 0.0))
+            for net_idx, lx, ly in comp_net_pads[ci]:
+                nb = net_bbox[net_idx]
+                rx, ry = _rotate_xy(lx, ly, rot)
+                wx, wy = px + rx, py + ry
+                if wx < nb[0]:
+                    nb[0] = wx
+                if wx > nb[1]:
+                    nb[1] = wx
+                if wy < nb[2]:
+                    nb[2] = wy
+                if wy > nb[3]:
+                    nb[3] = wy
+                nb[4] += 1.0
 
         expert_positions = design.get("placement", {}).get("positions", [None] * len(components))
         progressive_positions: list[dict | None] = [None] * len(components)
@@ -328,6 +367,7 @@ class BCDataset:
             lcx = max(0, min(W - 1, int((float(lxy[0]) - bounds["x"]) / res)))
             lcy = max(0, min(H - 1, int((float(lxy[1]) - bounds["y"]) / res)))
             placed_cells_by_side.add((bool(lp.get("bottom_layer", False)), lcy * W + lcx))
+            _update_net_bbox(li, lp)
 
         for comp_idx in order:
             comp = components[comp_idx]
@@ -390,10 +430,19 @@ class BCDataset:
                 progressive_positions[comp_idx] = expert_pos
                 placed_comp_indices.append(comp_idx)
                 placed_cells_by_side.add((expert_bot, expert_cell))
+                _update_net_bbox(comp_idx, expert_pos)
                 continue
             if action_mask[expert_action] < 0.5:
                 action_mask[expert_action] = 1.0
                 n_unmasked_expert += 1
+
+            hpwl_map_t = None
+            if use_hpwl_potential:
+                hpwl_np = compute_action_hpwl_map(
+                    bounds, H, W, res, n_rotations, action_mask.numpy(),
+                    comp_net_pads[comp_idx], net_bbox,
+                )
+                hpwl_map_t = torch.from_numpy(hpwl_np).to(torch.float16)
 
             node_features = build_node_features(step_design, semantics=semantics)
             raw_pair = build_pair_features(step_design, comp_idx, placed_comp_indices, semantics=semantics)
@@ -420,6 +469,8 @@ class BCDataset:
                 "action_mask": action_mask,
                 "placed_xy": placed_positions_xy(step_design, placed_comp_indices),
             }
+            if hpwl_map_t is not None:
+                obs["hpwl_map"] = hpwl_map_t
             steps.append({
                 "obs": obs,
                 "expert_action": expert_action,
@@ -434,6 +485,7 @@ class BCDataset:
             progressive_positions[comp_idx] = expert_pos
             placed_comp_indices.append(comp_idx)
             placed_cells_by_side.add((expert_bot, expert_cell))
+            _update_net_bbox(comp_idx, expert_pos)
 
         if (n_skipped or n_unmasked_expert) and aug_tag == "r0":
             logger.info(
@@ -487,6 +539,9 @@ def bc_loss(
     placed_xy = obs.get("placed_xy")
     if placed_xy is not None:
         placed_xy = placed_xy.to(device=device)
+    hpwl_map = obs.get("hpwl_map")
+    if hpwl_map is not None:
+        hpwl_map = hpwl_map.to(device=device, dtype=torch.float32)
 
     with get_autocast_context(device, precision):
         if encoder is not None and obs.get("node_features") is not None:
@@ -505,7 +560,10 @@ def bc_loss(
             z_star = obs["z_star"].to(device=device)
             Z_placed = obs["Z_placed"].to(device=device)
 
-        logits = policy(z_star, Z_placed, F_pair, grid_xy, action_mask, placed_xy=placed_xy)
+        logits = policy(
+            z_star, Z_placed, F_pair, grid_xy, action_mask,
+            placed_xy=placed_xy, hpwl_map=hpwl_map,
+        )
 
     logits_f32 = logits.float()
     sigma = float(getattr(cfg, "spatial_label_sigma_cells", 0.0)) if use_spatial_smoothing else 0.0

@@ -61,6 +61,7 @@ model:
   n_layers: 4                 # number of cross-attention layers
   gnn_layers: 2               # heterogeneous Component <-> Pad <-> Net MP layers
   max_query_tokens: 65536     # query chunk budget (B * chunk_L)
+  use_hpwl_potential: true    # physics-informed exact normalized ΔHPWL energy potential
 
 # ── Behavioural Cloning warm-start ────────────────────────────────────────
 bc:
@@ -90,6 +91,7 @@ bc:
   spatial_label_sigma_cells: 1.5 # Gaussian soft target around expert cell (cells)
   patience: 5                 # restore best val-loss weights after N non-improving epochs
   max_steps_per_board_per_epoch: 64 # balance small vs large boards within each BC epoch
+  enforce_parent_rings: false # train BC with full-board contrast; enforce rings in env/eval
 
 # ── Held-out Evaluation & Best-Checkpoint Selection ───────────────────────
 eval:
@@ -127,8 +129,8 @@ ppo:
   critic_lr: 3.0e-4           # reward critic LR
   constraint_critic_lr: 1.0e-4 # constraint critic LR
   critic_warmup_iters: 12     # critic-only warmup iterations before policy updates
-  kl_coef: 0.08               # stronger KL(pi || pi_BC_iter0) anchor so BC habits don't erode
-  bc_aux_coef: 0.05           # auxiliary BC imitation step per PPO iter (prevents BC drift > uniform)
+  kl_coef: 0.02               # gentle KL(pi || pi_BC_iter0) anchor (prevents drift while letting PPO optimize HPWL)
+  bc_aux_coef: 0.0            # disabled so PPO can optimize wirelength below human BC baseline
   bc_aux_batch_size: 8        # unaugmented expert steps per auxiliary BC anchor step
   normalize_loss_by_lambda: false # keep true 1 : λ weighting without shrinking reward gradients
   epochs: 3                   # PPO epochs per outer iteration (early-stopped by target_kl)
@@ -161,12 +163,12 @@ ppo:
 
   # Dual ascent
   dual_alpha:
-    c_clearance: 1.0
-    c_decap: 0.5
-    c_protection: 0.5
-    c_domain_sep: 0.5
+    c_clearance: 0.5
+    c_decap: 0.15
+    c_protection: 0.15
+    c_domain_sep: 0.15
   dual_ema_decay: 0.9         # EMA smoothing for φ_c before dual update
-  dual_max_lambda: 15.0       # generous cap without normalizing away reward updates
+  dual_max_lambda: 2.5        # bounded cap so constraints never drown out HPWL reward over 1000 iters
 
   # Checkpointing, held-out eval + logging
   eval_interval: 100          # run held-out fp32 greedy + routed eval & update best.pt every N iters

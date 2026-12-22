@@ -793,7 +793,12 @@ def plot_placement_heatmap(
                 grid_xy = torch.as_tensor(obs["grid_xy"], dtype=torch.float32)
                 action_mask = torch.as_tensor(obs["action_mask"], dtype=torch.float32)
                 placed_xy = obs.get("placed_xy")
-                logits = policy(z_star, Z_placed, F_pair, grid_xy, action_mask, placed_xy=placed_xy)
+                hpwl_map = (
+                    torch.as_tensor(env.compute_current_hpwl_map(obs["action_mask"]), dtype=torch.float32)
+                    if (getattr(policy, "use_hpwl_potential", False) and hasattr(env, "compute_current_hpwl_map"))
+                    else None
+                )
+                logits = policy(z_star, Z_placed, F_pair, grid_xy, action_mask, placed_xy=placed_xy, hpwl_map=hpwl_map)
                 if torch.isneginf(logits).all():
                     logits = torch.zeros_like(logits)
                 if stochastic:
@@ -954,9 +959,11 @@ def main(argv: list[str] | None = None) -> None:
             else int(ckpt_cfg_dict.get("env", {}).get("n_rotations", getattr(cfg.env, "n_rotations", 1)))
         )
 
+        use_hpwl_potential = "hpwl_beta_head.weight" in pol_sd
         policy = SCPTPolicy(
             d=model_d, pair_dim=model_pair_dim, n_heads=model_n_heads,
             n_layers=model_n_layers, n_rotations=n_rotations,
+            use_hpwl_potential=use_hpwl_potential,
         )
         policy.load_state_dict(pol_sd)
 

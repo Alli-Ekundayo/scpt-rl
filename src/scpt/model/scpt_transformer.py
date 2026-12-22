@@ -57,6 +57,7 @@ class SCPTPolicy(nn.Module):
         use_null_slot: bool = True,
         use_distance_bias: bool = True,
         use_pair_features: bool = True,
+        use_hpwl_potential: bool = False,
     ):
         super().__init__()
         self.d = d
@@ -69,6 +70,7 @@ class SCPTPolicy(nn.Module):
         self.use_null_slot = bool(use_null_slot)
         self.use_distance_bias = bool(use_distance_bias)
         self.use_pair_features = bool(use_pair_features)
+        self.use_hpwl_potential = bool(use_hpwl_potential)
 
         # Spatial encoding: raw board coordinates (mm) are normalised per board
         # to [-1, 1] (isotropic, so distances are preserved) and expanded with
@@ -98,6 +100,20 @@ class SCPTPolicy(nn.Module):
         # Predicting all `n_rotations` orientations from the shared cross-attention
         # cell embedding costs ~0 extra FLOPs compared to 1 orientation.
         self.logit_head = nn.Linear(d, self.n_rotations)
+
+        # Optional physics-informed wirelength potential: injects exact normalized
+        # per-action ΔHPWL(r, y, x) into both cell query embeddings and a
+        # component-conditioned energy residual `-β(z*) · ΔHPWL_norm(r, y, x)`.
+        if self.use_hpwl_potential:
+            self.hpwl_query_proj: nn.Linear | None = nn.Linear(self.n_rotations, d)
+            nn.init.zeros_(self.hpwl_query_proj.weight)
+            nn.init.zeros_(self.hpwl_query_proj.bias)
+            self.hpwl_beta_head: nn.Linear | None = nn.Linear(d, 1)
+            nn.init.normal_(self.hpwl_beta_head.weight, mean=0.0, std=0.01)
+            nn.init.constant_(self.hpwl_beta_head.bias, 0.5)
+        else:
+            self.hpwl_query_proj = None
+            self.hpwl_beta_head = None
 
         # Learnable "null" key/value.  It is used as the only context when
         # P = 0 and is ALWAYS appended to the placed-component context
@@ -199,7 +215,17 @@ class SCPTPolicy(nn.Module):
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
 
-    def forward(self, z_star, Z_placed, F_pair, grid_xy, action_mask, kv_mask=None, placed_xy=None):
+    def forward(
+        self,
+        z_star,
+        Z_placed,
+        F_pair,
+        grid_xy,
+        action_mask,
+        kv_mask=None,
+        placed_xy=None,
+        hpwl_map=None,
+    ):
         """Compute logits over grid cells.
 
         Supports both single-sample and batched inputs:
@@ -218,6 +244,8 @@ class SCPTPolicy(nn.Module):
                 components, in the same frame as grid_xy.  Enables the
                 distance-aware attention bias.  When omitted the policy still
                 works but cannot relate cells to placed-component locations.
+            hpwl_map: optional (R*L,) or (B, R*L) normalized per-action ΔHPWL
+                potential map (used when ``use_hpwl_potential=True``).
 
         Returns:
             logits: (L,) — logits over grid cells. Illegal cells get -inf.
@@ -229,6 +257,7 @@ class SCPTPolicy(nn.Module):
                 z_star.unsqueeze(0), Z_placed.unsqueeze(0), F_pair.unsqueeze(0),
                 grid_xy.unsqueeze(0), action_mask.unsqueeze(0), kv_mask=kv_mask,
                 placed_xy=placed_xy.unsqueeze(0) if placed_xy is not None else None,
+                hpwl_map=hpwl_map.unsqueeze(0) if hpwl_map is not None else None,
             )
             return result.squeeze(0)
 
@@ -277,9 +306,38 @@ class SCPTPolicy(nn.Module):
                 return None
             return self._dist_bias(cell_chunk, ctx_norm, kv_mask)
 
-        def _run(q_in, m_in, cell_chunk, K_in, V_in):
+        R = self.n_rotations
+        if action_mask.shape[1] != R * L:
+            raise ValueError(
+                f"action_mask length {action_mask.shape[1]} != n_rotations * L ({R} * {L})"
+            )
+        mask_3d = action_mask.view(B, R, L)
+
+        use_pot = (
+            self.use_hpwl_potential
+            and hpwl_map is not None
+            and self.hpwl_query_proj is not None
+            and self.hpwl_beta_head is not None
+            and hpwl_map.shape[1] == R * L
+        )
+        hpwl_3d = hpwl_map.view(B, R, L) if use_pot else None
+        if use_pot:
+            with torch.amp.autocast(device_type=z_star.device.type, enabled=False):
+                beta = F.softplus(
+                    F.linear(
+                        z_star.float(),
+                        self.hpwl_beta_head.weight.float(),
+                        self.hpwl_beta_head.bias.float() if self.hpwl_beta_head.bias is not None else None,
+                    )
+                )  # (B, 1) >= 0
+        else:
+            beta = None
+
+        def _run(q_in, m_in, cell_chunk, K_in, V_in, h_in=None):
             bias = _bias_for(cell_chunk)
             H_c = self.query_proj(q_in)
+            if use_pot and h_in is not None:
+                H_c = H_c + self.hpwl_query_proj(h_in.to(dtype=H_c.dtype))
             for layer in self.attn_layers:
                 H_c = layer(H_c, K_in, V_in, kv_mask=attn_kv_mask, attn_bias=bias)
             # Compute final action logits strictly in fp32 (outside any bf16/fp16
@@ -291,14 +349,9 @@ class SCPTPolicy(nn.Module):
                     self.logit_head.weight.float(),
                     self.logit_head.bias.float() if self.logit_head.bias is not None else None,
                 )  # (B, Lc, R) float32
+                if use_pot and h_in is not None and beta is not None:
+                    l_c = l_c - beta.unsqueeze(1) * h_in.float()
                 return l_c.masked_fill(m_in < 0.5, float("-inf"))
-
-        R = self.n_rotations
-        if action_mask.shape[1] != R * L:
-            raise ValueError(
-                f"action_mask length {action_mask.shape[1]} != n_rotations * L ({R} * {L})"
-            )
-        mask_3d = action_mask.view(B, R, L)
 
         # Chunk along L if total query tokens (B * L) exceeds max_query_tokens.
         # Queries only cross-attend to placed components (no inter-query
@@ -319,10 +372,18 @@ class SCPTPolicy(nn.Module):
             q_in = torch.cat([z_b, self._pos_enc(cell_chunk)], dim=-1)
             # (B, Lc, R)
             m_in = mask_3d[:, :, start:end].transpose(1, 2)
+            h_in = hpwl_3d[:, :, start:end].transpose(1, 2) if hpwl_3d is not None else None
             if use_cp:
-                l_chunk = checkpoint.checkpoint(_run, q_in, m_in, cell_chunk, K, V, use_reentrant=False)
+                if h_in is not None:
+                    l_chunk = checkpoint.checkpoint(
+                        _run, q_in, m_in, cell_chunk, K, V, h_in, use_reentrant=False
+                    )
+                else:
+                    l_chunk = checkpoint.checkpoint(
+                        _run, q_in, m_in, cell_chunk, K, V, use_reentrant=False
+                    )
             else:
-                l_chunk = _run(q_in, m_in, cell_chunk, K, V)
+                l_chunk = _run(q_in, m_in, cell_chunk, K, V, h_in)
             logits_chunks.append(l_chunk)
         logits_lr = torch.cat(logits_chunks, dim=1) if len(logits_chunks) > 1 else logits_chunks[0]
         # (B, L, R) -> (B, R, L) -> (B, R * L) matching env action = rot_idx * L + cell_idx

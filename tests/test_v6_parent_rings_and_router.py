@@ -207,3 +207,78 @@ def test_routability_aware_selection_score():
     assert summary["routed_via_ratio_mean"] is not None
     assert summary["per_board"][0]["routing"] is not None
     assert np.isfinite(summary["selection_score"])
+
+
+def test_hpwl_potential_end_to_end_bc_ppo_and_eval_mask_tiers():
+    """End-to-end check: ΔHPWL potential through BC, PPO-EAL, evaluate_episode + mask_tier_counts."""
+    board = BASE_DIR / "tc_logger_max232.kicad_pcb"
+    if not board.exists():
+        pytest.skip("tc_logger_max232 missing")
+
+    from types import SimpleNamespace
+    from scripts.train import _build_bc_cfg
+    from scpt.agent.ppo_eal import PPOEALTrainer
+    from scpt.model.value_heads import ValueHeads
+    from scpt.training.bc_pretrain import BCDataset, bc_pretrain
+    from scpt.training.eval_utils import evaluate_episode
+    from scpt.utils import load_cfg
+
+    # 1. Verify bc.enforce_parent_rings overrides env.enforce_parent_rings
+    master_cfg = load_cfg("configs/kaggle_ijcai.yaml")
+    bc_ns = _build_bc_cfg(master_cfg)
+    assert master_cfg.env.enforce_parent_rings is True
+    assert bc_ns.enforce_parent_rings is False
+    assert bc_ns.use_hpwl_potential is True
+
+    # 2. Build tiny policy with use_hpwl_potential=True
+    env = PcbPlacementEnv(
+        board,
+        EnvConfig(grid_resolution_mm=1.0, n_rotations=4, mask_geometry="courtyard_fallback", enforce_parent_rings=True),
+    )
+    enc = HeteroPCBEncoder(hidden=32, n_mp_layers=1)
+    pol = SCPTPolicy(
+        d=32, pair_dim=DEFAULT_PAIR_DIM, n_heads=2, n_layers=1,
+        n_rotations=4, use_hpwl_potential=True,
+    )
+    vh = ValueHeads(d=32, constraint_names=["c_clearance", "c_decap"])
+
+    # 3. BC dataset & 1 epoch with use_hpwl_potential=True + rings OFF
+    tiny_bc_cfg = SimpleNamespace(
+        grid_resolution_mm=1.0, max_grid_cells=None, min_spacing_mm=0.2,
+        n_rotations=4, mask_geometry="courtyard_fallback",
+        filter_non_components=True, lock_mechanical_parts=True,
+        parent_first_ordering=True, edge_clearance_mm=0.5,
+        enforce_keepouts=True, enforce_edge_parts=True, edge_io_band_mm=3.5,
+        enforce_hv_creepage=True, hv_creepage_mm=2.0,
+        enforce_parent_rings=False, use_hpwl_potential=True,
+        d=32, pair_dim=DEFAULT_PAIR_DIM, epochs=1, lr=1e-3,
+        bc_batch_size=8, augment_d4=False, spatial_label_sigma_cells=1.5,
+        precision="fp32",
+    )
+    ds = BCDataset([str(board)], tiny_bc_cfg)
+    steps = ds.all_steps()
+    assert steps and any("hpwl_map" in s["obs"] for s in steps)
+    hist = bc_pretrain(pol, ds, tiny_bc_cfg, encoder=enc)
+    assert len(hist) == 1 and np.isfinite(hist[0])
+
+    # 4. PPO-EAL update with KL-to-BC reference + ΔHPWL potential
+    ppo_cfg = SimpleNamespace(
+        d=32, pair_dim=DEFAULT_PAIR_DIM, clip_eps=0.2, gamma=0.99, gae_lambda=0.95,
+        sigma=1.0, constraint_names=["c_clearance", "c_decap"],
+        constraint_budgets={"c_clearance": 0.001, "c_decap": 0.04},
+        lr=1e-4, critic_lr=3e-4, constraint_critic_lr=1e-4, critic_warmup_iters=0,
+        kl_coef=0.02, bc_aux_coef=0.0, normalize_loss_by_lambda=False,
+        epochs=1, minibatch_size=8, finish_episode=True, max_steps_per_iter=64,
+        target_kl=0.05, dual_alpha=0.15, dual_ema_decay=0.9, dual_max_lambda=2.5,
+        precision="fp32",
+    )
+    trainer = PPOEALTrainer(pol, vh, ppo_cfg, encoder=enc)
+    trainer.set_bc_reference()
+    diag = trainer.update(env, n_steps=16)
+    assert np.isfinite(diag["policy_loss"]) and np.isfinite(diag["kl_to_bc"])
+
+    # 5. evaluate_episode must populate mask_tier_counts for Table 2
+    ep = evaluate_episode(pol.eval(), enc.eval(), env, d=32, pair_dim=DEFAULT_PAIR_DIM)
+    assert isinstance(ep.get("mask_tier_counts"), dict) and sum(ep["mask_tier_counts"].values()) > 0
+    assert ep["hpwl_ratio"] is not None and np.isfinite(ep["hpwl_ratio"])
+

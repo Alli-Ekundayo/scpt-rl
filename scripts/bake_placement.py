@@ -257,9 +257,11 @@ def _run_policy_rollout(
     encoder = HeteroPCBEncoder(
         node_dims=DEFAULT_NODE_DIMS, hidden=model_d, n_mp_layers=gnn_layers
     ).to(device)
+    use_hpwl_potential = "hpwl_beta_head.weight" in policy_state
     policy = SCPTPolicy(
         d=model_d, pair_dim=model_pair, n_heads=model_heads,
         n_layers=model_layers, n_rotations=n_rotations,
+        use_hpwl_potential=use_hpwl_potential,
     ).to(device)
     if enc_sd is not None:
         encoder.load_state_dict(enc_sd)
@@ -303,7 +305,12 @@ def _run_policy_rollout(
             grid_xy   = torch.as_tensor(obs["grid_xy"],     dtype=torch.float32, device=device)
             act_mask  = torch.as_tensor(obs["action_mask"], dtype=torch.float32, device=device)
             placed_xy = placed_positions_xy(design, placed_idx).to(device)
-            logits    = policy(z_star.to(device), Z_placed.to(device), F, grid_xy, act_mask, placed_xy=placed_xy)
+            hpwl_map = (
+                torch.as_tensor(env.compute_current_hpwl_map(obs["action_mask"]), dtype=torch.float32, device=device)
+                if use_hpwl_potential
+                else None
+            )
+            logits    = policy(z_star.to(device), Z_placed.to(device), F, grid_xy, act_mask, placed_xy=placed_xy, hpwl_map=hpwl_map)
             action    = int(logits.argmax().item())
 
             # ── Flat action → (mm, rot_deg) matching pcb_env.py step() ──────

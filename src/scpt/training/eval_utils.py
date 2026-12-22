@@ -27,6 +27,7 @@ def prepare_eval_obs(
     pair_dim: int,
     edge_index: dict[str, torch.Tensor] | None = None,
     precision: str = "fp32",
+    use_hpwl_potential: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Prepare policy input tensors from an env observation (including GNN edges)."""
     device = next(encoder.parameters()).device if encoder is not None else torch.device("cpu")
@@ -34,6 +35,12 @@ def prepare_eval_obs(
         "grid_xy": torch.as_tensor(obs["grid_xy"], dtype=torch.float32, device=device),
         "action_mask": torch.as_tensor(obs["action_mask"], dtype=torch.float32, device=device),
     }
+    if use_hpwl_potential and hasattr(env, "compute_current_hpwl_map"):
+        prepared["hpwl_map"] = torch.as_tensor(
+            env.compute_current_hpwl_map(obs["action_mask"]),
+            dtype=torch.float32,
+            device=device,
+        )
     design = env.current_design() if hasattr(env, "current_design") else None
     active_idx = env.current_active_index() if hasattr(env, "current_active_index") else None
     placed_indices = list(env.current_placed_indices()) if hasattr(env, "current_placed_indices") else []
@@ -86,6 +93,7 @@ def select_action(
             obs["grid_xy"].to(device),
             obs["action_mask"].to(device),
             placed_xy=obs["placed_xy"].to(device) if obs.get("placed_xy") is not None else None,
+            hpwl_map=obs["hpwl_map"].to(device=device, dtype=torch.float32) if obs.get("hpwl_map") is not None else None,
         )
     logits = logits.float()
     if torch.isneginf(logits).all():
@@ -114,7 +122,11 @@ def evaluate_episode(
     if edges is None and hasattr(env, "current_design"):
         edges = build_graph_edges(env.current_design())
 
-    prepared = prepare_eval_obs(env, obs, encoder, d, pair_dim, edge_index=edges, precision=eff_precision)
+    use_hpwl_potential = bool(getattr(policy, "use_hpwl_potential", False))
+    prepared = prepare_eval_obs(
+        env, obs, encoder, d, pair_dim, edge_index=edges, precision=eff_precision,
+        use_hpwl_potential=use_hpwl_potential,
+    )
     done = False
     total_reward = 0.0
     total_costs: dict[str, float] = {}
@@ -124,7 +136,10 @@ def evaluate_episode(
     while not done:
         action = select_action(policy, prepared, stochastic=stochastic, precision=eff_precision)
         obs, reward, terminated, truncated, info = env.step(action)
-        prepared = prepare_eval_obs(env, obs, encoder, d, pair_dim, edge_index=edges, precision=eff_precision)
+        prepared = prepare_eval_obs(
+            env, obs, encoder, d, pair_dim, edge_index=edges, precision=eff_precision,
+            use_hpwl_potential=use_hpwl_potential,
+        )
         done = terminated or truncated
         total_reward += float(reward)
         steps += 1
@@ -157,6 +172,7 @@ def evaluate_episode(
         "total_components": ep_metrics.get("total_components", steps),
         "placed_fraction": ep_metrics.get("placed_fraction", 1.0),
         "infeasible": bool(info.get("infeasible", ep_metrics.get("infeasible", False))),
+        "mask_tier_counts": ep_metrics.get("mask_tier_counts", {}),
     }
 
 

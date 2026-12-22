@@ -288,4 +288,57 @@ def test_forward_4_rotations_shape_masking_and_chunking():
     assert torch.allclose(l_single[valid[0]], lu[0][valid[0]], atol=1e-5)
 
 
+def test_hpwl_potential_chunking_gradients_and_direction():
+    """SCPTPolicy(use_hpwl_potential=True) lowers logits for high-ΔHPWL cells and chunks identically."""
+    torch.manual_seed(23)
+    pol_u = SCPTPolicy(
+        d=32, pair_dim=14, n_heads=4, n_layers=1,
+        max_query_tokens=None, n_rotations=4, use_hpwl_potential=True,
+    )
+    pol_c = SCPTPolicy(
+        d=32, pair_dim=14, n_heads=4, n_layers=1,
+        max_query_tokens=32, n_rotations=4, use_hpwl_potential=True,
+    )
+    pol_c.load_state_dict(pol_u.state_dict())
+
+    B, L, P = 2, 40, 3
+    z_star = torch.randn(B, 32)
+    Z_placed = torch.randn(B, P, 32)
+    F_pair = torch.randn(B, P, 14)
+    grid_xy = torch.randn(B, L, 2) * 20.0
+    placed_xy = torch.randn(B, P, 2) * 20.0
+    mask = torch.ones(B, 4 * L)
+    mask[:, 0] = 0.0
+    hpwl_map = torch.rand(B, 4 * L) * 2.0
+    hpwl_map[:, 0] = 0.0
+
+    # Zero-HPWL vs high-HPWL shift must strictly reduce logits (beta > 0)
+    lu_zero = pol_u(z_star, Z_placed, F_pair, grid_xy, mask, placed_xy=placed_xy, hpwl_map=torch.zeros_like(hpwl_map))
+    lu = pol_u(z_star, Z_placed, F_pair, grid_xy, mask, placed_xy=placed_xy, hpwl_map=hpwl_map)
+    lc = pol_c(z_star, Z_placed, F_pair, grid_xy, mask, placed_xy=placed_xy, hpwl_map=hpwl_map)
+
+    valid = mask > 0.5
+    assert torch.allclose(lu[valid], lc[valid], atol=1e-5)
+    assert (lu[valid] < lu_zero[valid]).all()
+    assert torch.isneginf(lu[:, 0]).all()
+
+    # Gradients flow cleanly through both hpwl_beta_head and hpwl_query_proj and match across chunking
+    torch.where(valid, lu, torch.zeros_like(lu)).sum().backward()
+    torch.where(valid, lc, torch.zeros_like(lc)).sum().backward()
+    assert pol_u.hpwl_beta_head.weight.grad is not None and torch.isfinite(pol_u.hpwl_beta_head.weight.grad).all()
+    assert pol_u.hpwl_query_proj.weight.grad is not None and torch.isfinite(pol_u.hpwl_query_proj.weight.grad).all()
+    for p_u, p_c in zip(pol_u.parameters(), pol_c.parameters()):
+        if p_u.grad is not None:
+            assert torch.allclose(p_u.grad, p_c.grad, atol=1e-4)
+
+    # Single-sample unbatched path too.
+    l_s = pol_u(
+        z_star[0], Z_placed[0], F_pair[0], grid_xy[0], mask[0],
+        placed_xy=placed_xy[0], hpwl_map=hpwl_map[0],
+    )
+    assert l_s.shape == (4 * L,)
+    assert torch.allclose(l_s[valid[0]], lu[0][valid[0]], atol=1e-5)
+
+
+
 

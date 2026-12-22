@@ -69,6 +69,7 @@ def build_models(cfg: SimpleNamespace):
     use_null_slot = bool(getattr(cfg.model, "use_null_slot", True))
     use_distance_bias = bool(getattr(cfg.model, "use_distance_bias", True))
     use_pair_features = bool(getattr(cfg.model, "use_pair_features", True))
+    use_hpwl_potential = bool(getattr(cfg.model, "use_hpwl_potential", False))
 
     encoder = HeteroPCBEncoder(
         node_dims=DEFAULT_NODE_DIMS,
@@ -85,6 +86,7 @@ def build_models(cfg: SimpleNamespace):
         use_null_slot=use_null_slot,
         use_distance_bias=use_distance_bias,
         use_pair_features=use_pair_features,
+        use_hpwl_potential=use_hpwl_potential,
     )
     value_heads = ValueHeads(
         d=cfg.model.d,
@@ -194,6 +196,11 @@ def load_checkpoint(
 
 def _build_bc_cfg(cfg: SimpleNamespace) -> SimpleNamespace:
     """Construct the bc_cfg namespace needed by BCDataset / bc_pretrain / eval_bc_loss."""
+    bc_ns = getattr(cfg, "bc", None)
+    bc_rings = getattr(bc_ns, "enforce_parent_rings", None) if bc_ns is not None else None
+    enforce_parent_rings = bool(
+        getattr(cfg.env, "enforce_parent_rings", False) if bc_rings is None else bc_rings
+    )
     return SimpleNamespace(
         grid_resolution_mm=cfg.env.grid_resolution_mm,
         max_grid_cells=getattr(cfg.env, "max_grid_cells", None),
@@ -209,11 +216,12 @@ def _build_bc_cfg(cfg: SimpleNamespace) -> SimpleNamespace:
         edge_io_band_mm=float(getattr(cfg.env, "edge_io_band_mm", 3.5)),
         enforce_hv_creepage=bool(getattr(cfg.env, "enforce_hv_creepage", False)),
         hv_creepage_mm=float(getattr(cfg.env, "hv_creepage_mm", 2.0)),
-        enforce_parent_rings=bool(getattr(cfg.env, "enforce_parent_rings", False)),
+        enforce_parent_rings=enforce_parent_rings,
         decap_ring_mm=float(getattr(cfg.env, "decap_ring_mm", 8.0)),
         crystal_ring_mm=float(getattr(cfg.env, "crystal_ring_mm", 10.0)),
         protection_ring_mm=float(getattr(cfg.env, "protection_ring_mm", 14.0)),
         diff_pair_ring_mm=float(getattr(cfg.env, "diff_pair_ring_mm", 12.0)),
+        use_hpwl_potential=bool(getattr(cfg.model, "use_hpwl_potential", False)),
         d=cfg.model.d,
         pair_dim=cfg.model.pair_dim,
         epochs=getattr(cfg.bc, "epochs", 1),
