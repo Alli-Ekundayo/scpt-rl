@@ -49,11 +49,18 @@ import json
 import logging
 import math
 import random
+import sys
 import time
 from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+
+# Ensure repo root is importable (so `from scripts.eval import _build_and_load`
+# works when invoked as `python3 scripts/eval_baselines.py` without PYTHONPATH).
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import numpy as np
 
