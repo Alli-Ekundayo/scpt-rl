@@ -21,19 +21,20 @@ echo "=== [1/4] Python runtime dependencies (preserving Kaggle PyTorch) ==="
 pip install -q --no-input gymnasium pyyaml scipy
 
 echo "=== [2/4] Searching for cached pcb_parser / pcb_router wheels ==="
+PY_TAG="$(python3 -c 'import sys; print(f"cp{sys.version_info.major}{sys.version_info.minor}")')"
 FOUND_PARSER=""
 FOUND_ROUTER=""
-for search_dir in "$WHEEL_CACHE" /kaggle/input/*/wheels /kaggle/input/*; do
-    if [ -d "$search_dir" ]; then
-        p=$(ls "$search_dir"/pcb_parser-*.whl 2>/dev/null | head -n 1 || true)
-        r=$(ls "$search_dir"/pcb_router-*.whl 2>/dev/null | head -n 1 || true)
+for search_root in "$WHEEL_CACHE" /kaggle/input; do
+    if [ -d "$search_root" ]; then
+        p=$(find -L "$search_root" -maxdepth 6 -name "pcb_parser-*-${PY_TAG}-*.whl" 2>/dev/null | head -n 1 || true)
+        r=$(find -L "$search_root" -maxdepth 6 -name "pcb_router-*-${PY_TAG}-*.whl" 2>/dev/null | head -n 1 || true)
         [ -n "$p" ] && [ -z "$FOUND_PARSER" ] && FOUND_PARSER="$p"
         [ -n "$r" ] && [ -z "$FOUND_ROUTER" ] && FOUND_ROUTER="$r"
     fi
 done
 
 if [ -n "$FOUND_PARSER" ] && [ -n "$FOUND_ROUTER" ]; then
-    echo "Found cached wheels:"
+    echo "Found cached wheels for $PY_TAG:"
     echo "  $FOUND_PARSER"
     echo "  $FOUND_ROUTER"
     pip install -q --force-reinstall --no-deps "$FOUND_PARSER" "$FOUND_ROUTER"
@@ -45,12 +46,16 @@ else
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
     fi
     export PATH="$HOME/.cargo/bin:$PATH"
+    # Build in /tmp so Cargo build scripts run even when /kaggle/working is mounted noexec
+    # (and avoid bloating /kaggle/working with ~2 GB of target/ artifacts).
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/scpt_cargo_target}"
+    mkdir -p "$CARGO_TARGET_DIR"
     pip install -q --no-input "maturin>=1.4,<2.0"
 
     (cd "$REPO_ROOT/rust/pcb_parser" && maturin build --release -o "$WHEEL_CACHE")
     (cd "$REPO_ROOT/rust/pcb_router" && maturin build --release -o "$WHEEL_CACHE")
 
-    pip install -q --force-reinstall --no-deps "$WHEEL_CACHE"/pcb_parser-*.whl "$WHEEL_CACHE"/pcb_router-*.whl
+    pip install -q --force-reinstall --no-deps "$WHEEL_CACHE"/pcb_parser-*-"${PY_TAG}"-*.whl "$WHEEL_CACHE"/pcb_router-*-"${PY_TAG}"-*.whl
 fi
 
 echo "=== [4/4] Installing scpt package (editable, --no-deps) ==="
