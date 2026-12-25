@@ -1,0 +1,74 @@
+[
+  {
+    "file": "greatscottgadgets__hackrf__hackrf-one.kicad_pcb",
+    "vol_path": "/runs/blind_test_boards/greatscottgadgets__hackrf__hackrf-one.kicad_pcb",
+    "repo": "https://github.com/greatscottgadgets/hackrf.git",
+    "rel_path": "hardware/hackrf-one/hackrf-one.kicad_pcb",
+    "n_placeable": 424,
+    "n_total": 437,
+    "expert_hpwl_mm": 7348.43
+  },
+  {
+    "file": "LibreSolar__mppt-2420-hc__mppt-2420-hc.kicad_pcb",
+    "vol_path": "/runs/blind_test_boards/LibreSolar__mppt-2420-hc__mppt-2420-hc.kicad_pcb",
+    "repo": "https://github.com/LibreSolar/mppt-2420-hc.git",
+    "rel_path": "kicad/mppt-2420-hc.kicad_pcb",
+    "n_placeable": 152,
+    "n_total": 169,
+    "expert_hpwl_mm": 2712.11
+  },
+  {
+    "file": "Diodes-Delight__Piunora-Hardware__Piunora.kicad_pcb",
+    "vol_path": "/runs/blind_test_boards/Diodes-Delight__Piunora-Hardware__Piunora.kicad_pcb",
+    "repo": "https://github.com/Diodes-Delight/Piunora-Hardware.git",
+    "rel_path": "KiCad/Piunora.kicad_pcb",
+    "n_placeable": 66,
+    "n_total": 72,
+    "expert_hpwl_mm": 3203.88
+  },
+  {
+    "file": "Edgeberry__Edgeberry-Baseboard__Edgeberry.kicad_pcb",
+    "vol_path": "/runs/blind_test_boards/Edgeberry__Edgeberry-Baseboard__Edgeberry.kicad_pcb",
+    "repo": "https://github.com/Edgeberry/Edgeberry-Baseboard.git",
+    "rel_path": "Edgeberry.kicad_pcb",
+    "n_placeable": 29,
+    "n_total": 39,
+    "expert_hpwl_mm": 1726.12
+  },
+  {
+    "file": "esp-rs__esp-rust-board__esp-rust-board.kicad_pcb",
+    "vol_path": "/runs/blind_test_boards/esp-rs__esp-rust-board__esp-rust-board.kicad_pcb",
+    "repo": "https://github.com/esp-rs/esp-rust-board.git",
+    "rel_path": "hardware/esp-rust-board/esp-rust-board.kicad_pcb",
+    "n_placeable": 54,
+    "n_total": 55,
+    "expert_hpwl_mm": 891.04
+  },
+  {
+    "file": "im-tomu__fomu-hardware__tomu-fpga.kicad_pcb",
+    "vol_path": "/runs/blind_test_boards/im-tomu__fomu-hardware__tomu-fpga.kicad_pcb",
+    "repo": "https://github.com/im-tomu/fomu-hardware.git",
+    "rel_path": "archive/dvt/pcb/tomu-fpga.kicad_pcb",
+    "n_placeable": 52,
+    "n_total": 53,
+    "expert_hpwl_mm": 200.21
+  },
+  {
+    "file": "rocketscream__TinyReflowController__TINY-REFLOW-CONTROLLER.kicad_pcb",
+    "vol_path": "/runs/blind_test_boards/rocketscream__TinyReflowController__TINY-REFLOW-CONTROLLER.kicad_pcb",
+    "repo": "https://github.com/rocketscream/TinyReflowController.git",
+    "rel_path": "TINY-REFLOW-CONTROLLER.kicad_pcb",
+    "n_placeable": 48,
+    "n_total": 54,
+    "expert_hpwl_mm": 617.6
+  },
+  {
+    "file": "AngelLM__ThorControlPCB__ControlPCB.kicad_pcb",
+    "vol_path": "/runs/blind_test_boards/AngelLM__ThorControlPCB__ControlPCB.kicad_pcb",
+    "repo": "https://github.com/AngelLM/ThorControlPCB.git",
+    "rel_path": "Source FIles/ControlPCB.kicad_pcb",
+    "n_placeable": 61,
+    "n_total": 73,
+    "expert_hpwl_mm": 2322.2
+  }
+]

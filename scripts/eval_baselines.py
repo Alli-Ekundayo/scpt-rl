@@ -1022,6 +1022,24 @@ def run_sa_under_mask(
     init_wall_s = time.perf_counter() - t_start
     positions = design["placement"]["positions"]
     placeable = list(env._placement_order)
+    if any(positions[ci] is None for ci in placeable):
+        ep_metrics = env._compute_episode_metrics(infeasible=True)
+        return _finalize_board_record(
+            env, design, ep_metrics, wall_s=time.perf_counter() - t_start,
+            extra={
+                "seed": seed,
+                "sa_init": init_mode,
+                "sa_budget_s": float(time_budget_s),
+                "sa_init_wall_s": float(init_wall_s),
+                "sa_loop_s": 0.0,
+                "sa_proposals": 0,
+                "sa_accepted": 0,
+                "sa_accept_rate": 0.0,
+                "sa_proposals_per_s": 0.0,
+            },
+            route=route, route_iterations=route_iterations, route_grid_scale=route_grid_scale,
+            expert_route=expert_route,
+        )
     if not placeable:
         ep_metrics = env._compute_episode_metrics(infeasible=False)
         return _finalize_board_record(
