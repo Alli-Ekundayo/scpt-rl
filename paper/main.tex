@@ -24,7 +24,7 @@
 
 \urlstyle{same}
 
-\title{SCPT-RL: A Sparse Coupled Placement Transformer Architecture\\for Domain-Aware Printed Circuit Board Placement}
+\title{SCPT-RL: Constructive Hard Masking and Physics-Informed\\Placement Transformers for Multi-Domain PCBs}
 
 \author{
 Anonymous Authors
@@ -35,7 +35,7 @@ Anonymous Authors
 \maketitle
 
 \begin{abstract}
-Automating printed circuit board (PCB) placement with reinforcement learning (RL) requires scaling from compact circuits to multi-domain boards under strict physical and electrical rules. Prior frameworks such as RL-PCB~\cite{vassallo2024learning} use local perturbation with soft overlap penalties, lacking global netlist coupling, constructive courtyard legality, and electrical semantics. We propose \textbf{SCPT-RL}, combining deterministic domain tagging, a tripartite Component--Pad--Net GNN, a Sparse Coupled Placement Transformer with multi-scale distance biases, a physics-informed exact $\Delta$HPWL energy residual, and 6-tier fallback courtyard and Guard~5 parent-ring masking, trained via $8\times D_4$ behavioral cloning and PHR Augmented Lagrangian PPO. On a repository- and family-disjoint 78-board KiCad corpus (58 train, 9 val, 9 untouched test, 2 OOD mega-boards up to 677 parts), SCPT-RL reaches $0.73\times$ untouched Test HPWL (95\% CI $[0.61,0.86]$), $0.73\times$ common-net routed WL, $1.15$--$1.23\times$ OOD HPWL, zero placed-part overlap, and 0.00\% pad-fallback at 9.97\,s/board---beating matched-time simulated annealing ($0.97\times$ Test, $2.39\times$ OOD) and matching $10\times$-budget SA ($0.70\times$ Test, $1.39\times$ OOD) at $9.8\times$ lower wall-clock. Controlled ablations isolate the $\Delta$HPWL residual as the key driver ($+0.42\times$ Test, $+0.99\times$ OOD) and show greedy min-$\Delta$HPWL under our mask achieves $0.63\times$ HPWL in 1.25\,s, while SCPT-RL excels on domain separation ($1.08\times$ vs.\ $1.34\times$), decoupling/protection, and 631-part OOD lookahead.
+Automating printed circuit board (PCB) placement under strict physical and electrical rules remains challenging at production scale. We propose \textbf{SCPT-RL}, a constructive framework combining deterministic domain tagging, 6-tier courtyard and Guard~5 parent-ring masking, a tripartite Component--Pad--Net GNN, a Sparse Coupled Placement Transformer, and an exact $\Delta$HPWL energy residual trained via $8\times D_4$ behavioral cloning and PHR Augmented Lagrangian PPO. Across 78 KiCad boards (up to 677 parts) and 7 unseen RL-PCB circuits under identical masks, our audit yields a clear finding: \textbf{parent-first ordering and hard 6-tier/Guard~5 masking drive most gains}, enabling 1.38--1.58\,s CPU greedy baselines (HPWL-only and CMDP cost-shaped) to reach $0.63$--$0.65\times$ expert HPWL and strong myopic rule compliance. Meanwhile, 3-seed SCPT-RL reaches $0.74\times$ HPWL ($0.76\times$ routed WL, $0.47\times$ on RL-PCB circuits, 0.00\% pad-fallback), beating per-board time-matched SA on 11/11 boards (paired ratio $0.701$ $[0.620, 0.779]$), matching $10\times$-budget SA ($1.024$) at $10.1\times$ speedup, and outperforming cost-shaped greedy on OOD mega-boards ($1.24\times$ vs.\ $1.29\times$; \texttt{boatcontrol} $1.40\times$ vs.\ $1.71\times$). Ablations confirm the $\Delta$HPWL residual ($+0.42\times / +0.99\times$) and show Guard~5 rings strictly outperform soft PHR penalties on identical rules (11/11 boards, $0.691$ $[0.621, 0.757]$).
 \end{abstract}
 
 % ============================================================================
@@ -46,12 +46,12 @@ Component placement is a pivotal bottleneck in printed circuit board (PCB) elect
 
 End-to-end RL for KiCad PCB placement was pioneered by \textbf{RL-PCB}~\cite{vassallo2024learning}, which models placement as cellular-automata-inspired iterative perturbation: components apply continuous displacement updates (TD3/SAC) from local neighborhood observations under an adaptive reward balancing half-perimeter wirelength (HPWL) and soft overlap penalties. While RL-PCB beat simulated annealing (SA-PCB) by 17--21\% in routed wirelength on compact circuits, scaling to production KiCad boards exposes four structural bottlenecks: (1) local observations lack global multi-hop netlist coupling; (2) soft overlap rewards permit collision exploitation (``overlap hacking''~\cite{skalse2022rewardhacking}, seen in our pad-only baseline at $0.77\times$ HPWL with $140\text{ mm}^2$ courtyard overlap); (3) generic rewards omit mechanical locking, keep-outs, HV creepage, and parent--child electrical rules; and (4) iterative perturbation scales poorly compared to fixed-horizon constructive placement.
 
-We propose \textbf{SCPT-RL} (Sparse Coupled Placement Transformer with Reinforcement Learning) and test a pre-registered hypothesis: \emph{global constructive cross-attention paired with hard geometric/parent-ring masking and a physics-informed wirelength potential delivers strong quality-per-second on strictly legal multi-domain PCBs across medium, large, and 500+-part boards, competing favorably with simulated annealing while preserving electrical domain structure.} Our contributions are fourfold:
+We propose \textbf{SCPT-RL} (Sparse Coupled Placement Transformer with Reinforcement Learning) and investigate whether global constructive cross-attention paired with hard geometric/parent-ring masking and a physics-informed wirelength potential delivers competitive quality-per-second on strictly legal multi-domain PCBs across medium, large, and 500+-part boards. Our contributions are fourfold:
 \begin{enumerate}
-    \item \textbf{Constructive Domain-Aware Architecture:} Deterministic 14-role/4-domain semantic tagging, tripartite Component--Pad--Net GNN, 4-layer Sparse Coupled Placement Transformer with multi-scale distance biases, null context slot, component-conditioned exact $\Delta$HPWL energy residual, and 6-tier \texttt{courtyard\_fallback} + Guard~5 parent-ring masking.
-    \item \textbf{Strict Disjoint 78-Board Benchmark \& External Baselines:} 58 train, 9 val, 9 untouched test, and 2 untouched OOD mega-boards (566--677 parts) plus unseen RL-PCB circuits, benchmarked against native/legalized experts, greedy min-$\Delta$HPWL, and matched/$10\times$ simulated annealing under identical masks with measured wall-clock scaling and deterministic common-net routing.
-    \item \textbf{Nine Controlled 2-Seed Ablations:} Retrained ablations isolating the $\Delta$HPWL potential, $8\times D_4$ augmentation, 20-dim pair features, multi-scale distance bias, tripartite GNN, null slot, KL anchoring ($\beta_{\text{KL}}\in\{0.02, 0.08\}$), and soft decap training.
-    \item \textbf{Candid Diagnosis of Constructive Masking vs.\ Learned Residuals:} Empirical proof that physics-informed residuals unlock a $0.42\times$ in-distribution and $0.99\times$ OOD leap over pure-attention RL, alongside a transparent analysis of why greedy min-$\Delta$HPWL under our ordering and mask outperforms pure wirelength search while SCPT-RL excels on domain separation, protection, and 631-part OOD generalization.
+    \item \textbf{Constructive Domain-Aware Architecture:} Deterministic 14-role/4-domain tagging, 6-tier \texttt{courtyard\_fallback} + Guard~5 masking, tripartite GNN, 4-layer Sparse Coupled Placement Transformer with distance biases and null slot (via stabilizers), and an exact $\Delta$HPWL residual ($4{,}865{,}306$ params).
+    \item \textbf{Disjoint 78-Board Benchmark \& Baselines:} 58 train, 9 val, 9 held-out test, and 2 OOD mega-boards (566--677 parts, including strictly fresh \texttt{boatcontrol}) plus 7 unseen RL-PCB circuits, benchmarked across 3 seeds against experts, greedy min-$\Delta$HPWL, and per-board matched/$10\times$ SA with paired CIs and common-net routing.
+    \item \textbf{Eight Controlled 2-Seed Ablations (9-Variant Matrix):} Retrained ablations isolating the $\Delta$HPWL residual, true mask-off Guard~5 rings vs.\ soft PHR penalties on identical rules, $8\times D_4$ aug., pair features, distance bias, GNN, null slot, and KL anchoring ($\beta_{\text{KL}}\in\{0.02, 0.08\}$).
+    \item \textbf{Candid Diagnosis of Masking vs.\ RL:} Controlled evidence that $\Delta$HPWL residuals ($+0.42\times / +0.99\times$) and Guard~5 rings ($+0.31\times / +0.86\times$) drive legality and scale, while greedy min-$\Delta$HPWL under our mask beats RL on pure wirelength ($0.63\times$ vs.\ $0.74\times$) and SCPT-RL beats matched SA on 11/11 boards.
 \end{enumerate}
 
 % ============================================================================
@@ -98,7 +98,7 @@ Constrained MDPs~\cite{altman1999cmdp} are solved via CPO~\cite{achiam2017cpo}, 
 \begin{figure*}[t]
 \centering
 \includegraphics[width=\textwidth]{figures/fig_architecture.png}
-\caption{SCPT-RL architecture (4.86M parameters): Rust \texttt{pcb\_parser} and deterministic semantic tagger feed \texttt{HeteroPCBEncoder} (1.13M), \texttt{SCPTPolicy} cross-attention + physics-informed $\Delta$HPWL energy residual (3.39M) filtered by \texttt{courtyard\_fallback} + Guard~5 parent rings, and detached \texttt{ValueHeads} (335K) trained via $8\times D_4$ BC $\to$ PHR PPO-AL with permanent iter-0 KL anchoring and deterministic \texttt{pcb\_router} evaluation.}
+\caption{SCPT-RL architecture (4,865,306 parameters): Rust \texttt{pcb\_parser} and deterministic semantic tagger feed \texttt{HeteroPCBEncoder} (1.13M), \texttt{SCPTPolicy} cross-attention + $\Delta$HPWL energy residual (3.40M) filtered by the 6-tier \texttt{courtyard\_fallback} + Guard~5 parent-ring mask, and detached \texttt{ValueHeads} (335K) trained via $8\times D_4$ BC $\to$ PHR PPO-AL with permanent iter-0 KL anchoring and deterministic \texttt{pcb\_router} evaluation.}
 \label{fig:arch}
 \end{figure*}
 
@@ -125,7 +125,7 @@ Enclosure-fixed mounting holes, fiducials, displays, and external connectors loc
 % ============================================================================
 \section{SCPT-RL Architecture and Training}
 % ============================================================================
-Figure~\ref{fig:arch} summarizes the SCPT-RL pipeline (4,863,769 total parameters).
+Figure~\ref{fig:arch} summarizes the SCPT-RL pipeline (4,865,306 total parameters; adding the $\Delta$HPWL residual adds 1,537 weights over the 4,863,769-parameter pre-potential model).
 
 \subsection{Tripartite Heterogeneous GNN Encoder}
 To overcome RL-PCB's local neighborhood limitation, \texttt{HeteroPCBEncoder} (1.13M params) models the netlist as a tripartite graph $G = (V_C, V_P, V_N, E_{CP}, E_{PN})$~\cite{schlichtkrull2018rgcn}:
@@ -145,7 +145,7 @@ Type-specific 2-layer ReLU MLPs with \texttt{LayerNorm} project inputs to $d = 2
 \end{equation}
 
 \subsection{Sparse Coupled Placement Transformer \& $\Delta$HPWL Residual}
-Rather than quadratic self-attention over all grid cells, \texttt{SCPTPolicy} (3.39M params) runs 4 layers of 8-head cross-attention~\cite{vaswani2017attention}. Grid coordinates $\mathbf{x}_q$ and placed coordinates $\mathbf{x}_j$ are isotropically normalized into $[-1,1]^2$ over legal cells and lifted via 8-band dyadic Fourier features~\cite{tancik2020fourier} $\gamma(\tilde{\mathbf{x}}) \in \mathbb{R}^{34}$. Queries $\mathbf{q}_q = \mathbf{W}_Q[\mathbf{z}_*;\gamma(\tilde{\mathbf{x}}_q)]$ attend \emph{sparsely} over the $P$ placed components coupled with 20-dim live pair features $\mathbf{f}_{\text{pair}}(*, j)$ (14 geometric/netlist cues plus 6 semantic relationship flags: decap/bulk/protection/crystal partner, same domain, analog--noisy cue).
+Rather than quadratic self-attention over all grid cells, \texttt{SCPTPolicy} (3.40M params) runs 4 layers of 8-head cross-attention~\cite{vaswani2017attention}. Grid coordinates $\mathbf{x}_q$ and placed coordinates $\mathbf{x}_j$ are isotropically normalized into $[-1,1]^2$ over legal cells and lifted via 8-band dyadic Fourier features~\cite{tancik2020fourier} $\gamma(\tilde{\mathbf{x}}) \in \mathbb{R}^{34}$. Queries $\mathbf{q}_q = \mathbf{W}_Q[\mathbf{z}_*;\gamma(\tilde{\mathbf{x}}_q)]$ attend \emph{sparsely} over the $P$ placed components coupled with 20-dim live pair features $\mathbf{f}_{\text{pair}}(*, j)$ (14 geometric/netlist cues plus 6 semantic relationship flags: decap/bulk/protection/crystal partner, same domain, analog--noisy cue).
 
 Three inductive biases preserve spatial scale and interconnect physics---each ablated in Table~\ref{tab:ablations}: (1) per-head squared-distance bias $b_h(q,j) = -\alpha_h\|\tilde{\mathbf{x}}_q - \tilde{\mathbf{x}}_j\|_2^2$ with $\alpha_h = \mathrm{softplus}(u_h)$ log-spaced over $[0.03, 1.0]$; (2) a learnable null key/value slot $(\mathbf{k}_\varnothing,\mathbf{v}_\varnothing)$ with bias $b_{h,\varnothing}$ preventing distant cells from placing 100\% softmax mass on the nearest placed part; and (3) a \textbf{physics-informed exact $\Delta$HPWL potential} computing the board-size-invariant, $D_4$-equivariant incremental wirelength map $h(r,q) = \mathrm{clip}\!\left((\Delta\text{HPWL}(r,q) - \min\Delta\text{HPWL}) / D_B,\, 0,\, 10\right)$ over legal actions, injected both into cell queries ($\mathbf{H}_c \leftarrow \mathbf{H}_c + \mathbf{W}_h \mathbf{h}_q$, zero-initialized) and as a component-conditioned energy residual on the \texttt{fp32} logit head:
 \begin{equation}
@@ -181,29 +181,29 @@ Five detached critics (\texttt{ValueHeads}, 335K params) consume mean-pooled emb
 \begin{figure*}[t]
 \centering
 \includegraphics[width=\textwidth]{figures/fig_scaling_pareto.png}
-\caption{\textbf{(a)} Measured placement wall-clock time (s) vs.\ placeable component count $N \in [5, 631]$ (log--log) across untouched Test (9) + OOD Mega (2) for SCPT-RL (\texttt{fp32} CUDA-synced), Greedy min-$\Delta$HPWL (CPU), SA-matched (CPU, dashed), and SA-$10\times$ (CPU). On 631-part \texttt{boatcontrol}, SCPT-RL runs in 56.2\,s vs.\ SA-$10\times$ 557\,s ($9.9\times$ speedup). \textbf{(b)} Quality-vs.-time frontier on untouched Test (9) with 95\% bootstrap CIs: adding the $\Delta$HPWL residual shifts SCPT-RL from $1.14\times$ to $0.73\times$ (beating SA-matched $0.97\times$ and matching SA-$10\times$ $0.70\times$ at $9.8\times$ lower wall-clock), while Greedy under our identical mask reaches $0.63\times$ in 1.25\,s.}
+\caption{\textbf{(a)} Measured placement wall-clock time (s) vs.\ placeable component count $N \in [5, 631]$ (log--log) across held-out Test (9) + OOD Mega (2) for 3-seed SCPT-RL (\texttt{fp32} CUDA-synced), Greedy min-$\Delta$HPWL (CPU), SA-matched (CPU, dashed), and SA-$10\times$ (CPU). On 631-part \texttt{boatcontrol}, SCPT-RL runs in 59.3\,s vs.\ SA-$10\times$ 595\,s ($10.0\times$ speedup). \textbf{(b)} Quality-vs.-time frontier on held-out Test (9) with 95\% bootstrap CIs: adding the $\Delta$HPWL residual and Guard~5 rings shifts SCPT-RL from $1.14\times$ ($-$Pot.) / $1.04\times$ (no rings) to $0.74\times$ (beating SA-matched $1.00\times$ and matching SA-$10\times$ $0.70\times$ at $10.1\times$ lower wall-clock), while Greedy ($0.63\times$, 1.38\,s) and Greedy-Shaped ($0.65\times$, 1.58\,s) dominate CPU wirelength under our identical mask.}
 \label{fig:scaling}
 \end{figure*}
 
-\subsection{Strict Disjoint 78-Board Split and RL-PCB Circuits}
-We assemble 78 real KiCad boards from open-source repositories spanning power controllers, FPGA modules, IoT sensors, USB-PD analyzers, motor shields, and industrial SBCs, enforcing strict \textbf{repository- and project-family separation} across four partitions in \texttt{configs/kaggle\_ijcai.yaml}: (1) \textbf{58 Train} (5--207 parts, 42 repos); (2) \textbf{9 Validation} (3 Small, 4 Medium, 2 Large; used strictly for BC early stopping and \texttt{best.pt} selection); (3) \textbf{9 Untouched Test} (4 Small 5--11 total / 5--9 placeable; 3 Medium 29--59 / 28--56 placeable; 2 Large 110--177 / 93--171 placeable); and (4) \textbf{2 Untouched OOD Mega-Boards} exceeding the largest training board by 2.7--3.3$\times$ (\texttt{ciaa\_acc}: 566 total / 546 placeable; \texttt{boatcontrol}: 677 total / 631 placeable). We also benchmark on RL-PCB's published KiCad circuits~\cite{vassallo2024learning}, explicitly excluding the 2 circuits present in our training split (\texttt{PModBoard}, \texttt{bistable\_oscillator}) to report strictly on the \textbf{7 unseen RL-PCB circuits}.
+\subsection{Disjoint 78-Board Split and RL-PCB Circuits}
+We assemble 78 real KiCad boards enforcing \textbf{repository- and family-disjoint splits} (\texttt{configs/kaggle\_ijcai.yaml}): (1) \textbf{58 Train} (5--207 parts, 42 repos); (2) \textbf{9 Val} (early stopping / \texttt{best.pt}); (3) \textbf{9 Held-Out Test} (4 Small 5--9 placeable, 3 Med 28--56, 2 Large 93--171); and (4) \textbf{2 OOD Mega-Boards} (\texttt{ciaa\_acc}: 566/546; \texttt{boatcontrol}: 677/631, $2.7$--$3.3\times$ largest train board). Transparently, the 9 test boards came from an earlier 18-board held-out diagnostic split (and \texttt{ciaa\_acc} informed pre-potential diagnostics), leaving \texttt{boatcontrol} strictly fresh. We also evaluate on RL-PCB's \textbf{7 unseen KiCad circuits}~\cite{vassallo2024learning} (excluding 2 training circuits: \texttt{PModBoard}, \texttt{bistable\_oscillator}).
 
 \subsection{External Baselines Under Identical Hard Masks}
-Every method executes inside the identical \texttt{courtyard\_fallback} + Guard~5 mask, locked-part fixture, and evaluation harness (\texttt{scripts/eval\_baselines.py}):
+Every method executes inside the identical 6-tier \texttt{courtyard\_fallback} + Guard~5 mask, locked-part fixture, and evaluation harness (\texttt{scripts/eval\_baselines.py}); note that neural inference runs on a Tesla T4 GPU (\texttt{fp32}) while Greedy and SA run on CPU:
 \begin{itemize}
     \item \textbf{Native Expert \& Expert-Legalized:} Native KiCad layouts serve as $1.00\times$ reference ($27.77\text{ mm}^2$ total courtyard overlap on Test+OOD, of which $1.16\text{ mm}^2$ is pre-existing overlap among mechanically locked parts on \texttt{ethersweep} $5.14\text{ mm}^2$ and \texttt{boatcontrol} $7.57\text{ mm}^2$, and $26.61\text{ mm}^2$ is placed-part overlap). \textbf{Expert-Legalized} snaps rejected expert moves to the nearest legal cell, yielding $0.00\text{ mm}^2$ placed-part overlap.
     \item \textbf{Random-Legal (3 seeds):} Uniformly samples legal actions along $\pi_{\text{ord}}$.
-    \item \textbf{Greedy min-$\Delta$HPWL Constructive:} Selects the exact legal cell minimizing immediate $\Delta\text{HPWL}_t$ along $\pi_{\text{ord}}$ under the identical mask, isolating what the learned policy adds beyond ordering and masking.
-    \item \textbf{Simulated Annealing under \texttt{courtyard\_fallback} (3 seeds):} Refined via mask-filtered relocations and rotations at \textbf{SA-matched} (equal wall-clock per board to SCPT-RL) and \textbf{SA-$10\times$} ($10\times$ wall-clock budget).
-    \item \textbf{SCPT-RL Variants (2 seeds each: 42, 123):} \textbf{SCPT-RL (+Pot., $\beta=0.02$)} and \textbf{SCPT-RL (+Pot., $\beta=0.08$)} use the full master architecture with the $\Delta$HPWL potential (150 PPO iters, \texttt{fp16} train / \texttt{fp32} eval); \textbf{SCPT-RL ($-$Pot.)} runs the pre-potential attention policy for 1,000 iters (matching ablation \texttt{09\_no\_hpwl\_potential} at 150 iters).
+    \item \textbf{Greedy Constructive Baselines (CPU):} \textbf{Greedy $\Delta$HPWL} minimizes exact immediate $\Delta\text{HPWL}_t$ along $\pi_{\text{ord}}$ under the identical mask; \textbf{Greedy-Shaped} minimizes the \emph{exact same} normalized CMDP step objective as SCPT-RL ($c_{\text{hpwl}} + 0.1 c_{\text{spread}} + 0.15 r_{\text{tier2}} + c_{\text{decap}} + c_{\text{protection}} + c_{\text{domain\_sep}}$), providing a strictly fair multi-objective greedy control.
+    \item \textbf{Simulated Annealing under \texttt{courtyard\_fallback} (3 seeds):} Python loop calling Rust \texttt{pcb\_parser} masks per proposal from random-legal start, applying single-part relocation+rotation moves with geometric cooling ($T_0 = 0.05\,\text{HPWL}_{\text{exp}} \to 10^{-4}\,\text{HPWL}_{\text{exp}}$). \textbf{SA-matched} matches SCPT-RL's \emph{per-board} wall-clock ($0.05\text{ s}$ on 5 parts to $59.6\text{ s}$ on 631 parts; mean $10.47\text{ s}$); \textbf{SA-$10\times$} uses $10\times$ per-board budget.
+    \item \textbf{SCPT-RL Variants:} \textbf{SCPT-RL (+Pot., 3s)} trains the full architecture with the $\Delta$HPWL potential across \textbf{3 seeds (42, 123, 456)} for 250 PPO iters ($\beta_{\text{KL}}=0.02$, \texttt{fp16} train / \texttt{fp32} eval); \textbf{SCPT-RL (+Pot., $\beta=0.08$, 2s)} evaluates stronger KL anchoring (150 iters); and \textbf{SCPT-RL ($-$Pot., 2s)} runs the pre-potential attention policy for 1,000 iters (matching ablation \texttt{09} at 150 iters).
 \end{itemize}
 
-\subsection{Metrics, Common-Net Routing, and Uncertainty}
-We report stratified geometric-mean HPWL ratio to native expert with \textbf{2,000-resample bootstrap 95\% CIs}, measured CUDA-synchronized wall-clock (s/board) vs.\ $N$, exact Tier 1--4 fallback firing rates, and post-placement routing via deterministic \texttt{pcb\_router} (seeded A* rip-up-and-reroute, 4 iterations, $\le 250$ parts) strictly over \textbf{commonly completed nets} ($\text{routed}(\text{method}) \cap \text{routed}(\text{expert})$) alongside raw completion rate.
+\subsection{Metrics, Common-Net Routing, and Paired Uncertainty}
+We report stratified geometric-mean HPWL ratio to native expert alongside \textbf{paired per-board bootstrap 95\% CIs} (5,000 resamples of $\text{HPWL}(A,b)/\text{HPWL}(B,b)$, eliminating board-difficulty variance), measured CUDA-synchronized wall-clock (s/board) vs.\ $N$, exact Tier 1--4 fallback firing rates, and post-placement routing via deterministic \texttt{pcb\_router} (seeded A* rip-up-and-reroute, 4 iterations, $\le 250$ parts) strictly over \textbf{commonly completed nets} ($\text{routed}(\text{method}) \cap \text{routed}(\text{expert})$).
 
 \begin{table}[t]
 \centering
-\caption{Stratified greedy \texttt{fp32} HPWL ratio to native expert ($\downarrow$, geomean [95\% bootstrap CI]) on untouched \textbf{Test (9) + OOD (2)}, placed-part courtyard overlap ($\text{mm}^2$, excluding constant $1.16\text{ mm}^2$ locked-part overlap), and mean wall-clock time (s/board).}
+\caption{Stratified greedy \texttt{fp32} HPWL ratio to native expert ($\downarrow$, geomean [95\% bootstrap CI]) on held-out \textbf{Test (9) + OOD (2)}, placed-part courtyard overlap ($\text{mm}^2$, excluding constant $1.16\text{ mm}^2$ locked-part overlap), and mean wall-clock time (s/board).}
 \label{tab:main_test}
 \setlength{\tabcolsep}{1.8pt}
 \footnotesize
@@ -214,17 +214,18 @@ We report stratified geometric-mean HPWL ratio to native expert with \textbf{2,0
 Expert (native) & $1.00\times$ & $1.00\times$ & $1.00\times$ & $1.00\times$ & $26.61$ & -- \\
 Expert (legal.) & $1.02\times$ & $1.03\times$ & $1.07\times$ & $1.08\times$ & $0.00$ & $0.96$ \\
 Random-Legal (3s) & $1.71\times$ & $2.26\times$ & $2.32\times$ & $3.12\times$ & $0.00$ & $0.98$ \\
-\textbf{Greedy $\Delta$HPWL} & $\mathbf{0.63\times}$ & $\mathbf{0.80\times}$ & $\mathbf{0.89\times}$ & $1.17\times$ & $\mathbf{0.00}$ & $\mathbf{1.25}$ \\
-SA-matched (3s) & $0.97\times$ & $1.29\times$ & $1.54\times$ & $2.39\times$ & $0.00$ & $9.75$ \\
-SA-$10\times$ (3s) & $0.70\times$ & $0.92\times$ & $1.04\times$ & $1.39\times$ & $0.00$ & $97.44$ \\
+\textbf{Greedy $\Delta$HPWL} & $\mathbf{0.63\times}$ & $\mathbf{0.80\times}$ & $\mathbf{0.89\times}$ & $1.17\times$ & $\mathbf{0.00}$ & $\mathbf{1.38}$ \\
+Greedy-Shaped & $0.65\times$ & $0.83\times$ & $0.93\times$ & $1.29\times$ & $\mathbf{0.00}$ & $1.58$ \\
+SA-matched (3s) & $1.00\times$ & $1.29\times$ & $1.54\times$ & $2.35\times$ & $0.00$ & $10.47$ \\
+SA-$10\times$ (3s) & $0.70\times$ & $0.92\times$ & $1.04\times$ & $1.41\times$ & $0.00$ & $104.67$ \\
 \midrule
 SCPT-RL ($-$Pot., 2s)$^\dagger$ & $1.14\times$ & $1.61\times$ & $1.49\times$ & $2.20\times$ & $0.00$ & $9.75$ \\
-\textbf{SCPT-RL (+Pot., 2s)} & $\mathbf{0.73\times}$ & $0.98\times$ & $0.99\times$ & $1.23\times$ & $\mathbf{0.00}$ & $9.97$ \\
+\textbf{SCPT-RL (+Pot., 3s)} & $\mathbf{0.74\times}$ & $0.97\times$ & $1.06\times$ & $1.24\times$ & $\mathbf{0.00}$ & $10.39$ \\
 SCPT-RL (+Pot., $\beta.08$) & $0.78\times$ & $1.16\times$ & $1.06\times$ & $\mathbf{1.15\times}$ & $\mathbf{0.00}$ & $10.01$ \\
 \bottomrule
 \end{tabular}
 \vspace{1pt}
-{\scriptsize 95\% CIs on Test (9): Greedy $[0.48, 0.80]$, SA-$10\times$ $[0.52, 0.90]$, SCPT-RL (+Pot.) $[0.61, 0.86]$, (+Pot., $\beta.08$) $[0.63, 0.96]$, SA-matched $[0.72, 1.27]$, ($-$Pot.) $[0.93, 1.37]$. Prior pad-only baseline hacked overlap ($0.77\times$ at $140\text{ mm}^2$). $^\dagger$1,000-iter best ($1.45\times$ at final iter 1,000).}
+{\scriptsize Marginal 95\% CIs on Test (9): Greedy $[0.48, 0.80]$, Greedy-Shaped $[0.49, 0.84]$, SA-$10\times$ $[0.52, 0.91]$, SCPT-RL (+Pot., 3s) $[0.63, 0.87]$ (OOD $[1.08, 1.41]$), SA-matched $[0.76, 1.28]$. Paired ratios (11 boards): SCPT/SA-matched $0.701$ $[0.620, 0.779]$ (11/11), SCPT/SA-$10\times$ $1.024$ $[0.959, 1.093]$, SCPT/Greedy-Shaped $1.111$ $[1.024, 1.201]$. $^\dagger$1,000-iter best ($1.45\times$ final).}
 \end{table}
 
 % ============================================================================
@@ -234,26 +235,26 @@ SCPT-RL (+Pot., $\beta.08$) & $0.78\times$ & $1.16\times$ & $1.06\times$ & $\mat
 \begin{figure*}[t]
 \centering
 \includegraphics[width=\textwidth]{figures/fig_empirical_results.png}
-\caption{Verified Kaggle Notebook 4 empirical summary on untouched Test (9) + OOD Mega (2). \textbf{(a)} Scale-stratified HPWL/expert across Small, Medium, Large, and OOD Mega boards. \textbf{(b)} Controlled 2-seed ablation $\Delta$HPWL relative to \texttt{SCPT-RL (+Pot.)} ($0.73\times$ Test / $1.23\times$ OOD): removing the $\Delta$HPWL potential (\texttt{09}) causes a $+0.42\times$ Test / $+0.99\times$ OOD regression, while removing $D_4$ (\texttt{07}) or distance bias (\texttt{06}) degrades Test/OOD stability. \textbf{(c)} Post-placement deterministic \texttt{pcb\_router} common-net routed wirelength vs.\ common-net vias relative to native expert.}
+\caption{Verified empirical summary on held-out Test (9) + OOD Mega (2). \textbf{(a)} Scale-stratified HPWL/expert across Small, Medium, Large, and OOD Mega boards (3-seed SCPT-RL and Greedy-Shaped). \textbf{(b)} Controlled 2-seed ablation $\Delta$HPWL relative to \texttt{Full (+Pot.)} ($0.73\times$ Test / $1.23\times$ OOD): removing the $\Delta$HPWL potential (\texttt{09}, $+0.42\times/+0.99\times$) and removing Guard~5 rings under true mask-off evaluation (\texttt{01}, $+0.31\times/+0.86\times$) dominate every other factor. \textbf{(c)} Post-placement deterministic \texttt{pcb\_router} common-net routed wirelength vs.\ common-net vias relative to native expert.}
 \label{fig:summary}
 \end{figure*}
 
 \subsection{Main Benchmark, Legality Audit, and Wall-Clock Scaling}
-Table~\ref{tab:main_test} and Figures~\ref{fig:scaling}--\ref{fig:summary} report the full benchmark across untouched Test (9) and OOD Mega (2). Four findings stand out:
+Table~\ref{tab:main_test} and Figures~\ref{fig:scaling}--\ref{fig:summary} report the full benchmark across held-out Test (9) and OOD Mega (2). Four findings stand out:
 \begin{enumerate}
-    \item \textbf{Physics-Informed Residual Unlocks Scale Generalization:} Pure cross-attention without the $\Delta$HPWL residual (\texttt{SCPT-RL ($-$Pot.)}) achieves $1.14\times$ Test $[0.93, 1.37]$ and $2.20\times$ OOD Mega (degrading to $1.45\times$ Test / $2.72\times$ OOD by iter 1,000). Injecting the exact normalized $\Delta$HPWL energy residual (\texttt{SCPT-RL (+Pot.)}, 150 iters) slashes Test HPWL to $\mathbf{0.73\times}$ $[0.61, 0.86]$ ($0.50\times$ Small, $0.98\times$ Medium, $0.99\times$ Large) and cuts OOD Mega nearly in half to $\mathbf{1.23\times}$ ($0.96\times$ on 546-part \texttt{ciaa\_acc}), with $\beta_{\text{KL}}=0.08$ reaching $\mathbf{1.15\times}$ OOD ($0.98\times$ \texttt{ciaa\_acc}, $1.34\times$ [seed 42: $1.16\times$] on 631-part \texttt{boatcontrol}).
-    \item \textbf{Decisive Win Over SA-Matched and $9.8\times$ Speedup Over SA-$10\times$:} At matched wall-clock ($9.97\text{ s}$ vs.\ $9.75\text{ s}$), \texttt{SCPT-RL (+Pot.)} beats SA-matched by 25\% on Test ($0.73\times$ vs.\ $0.97\times$) and 49\% on OOD Mega ($1.23\times$ vs.\ $2.39\times$). Against SA-$10\times$ ($97.44\text{ s}$/board; $556.8\text{ s}$ on \texttt{boatcontrol}), \texttt{SCPT-RL (+Pot.)} closely matches Test HPWL ($0.73\times$ vs.\ $0.70\times$) and beats SA-$10\times$ on Large ($0.99\times$ vs.\ $1.04\times$) and OOD Mega ($1.15$--$1.23\times$ vs.\ $1.39\times$) at $\mathbf{9.8\times}$ lower wall-clock.
-    \item \textbf{Greedy min-$\Delta$HPWL Is a Formidable Baseline:} Under our identical parent-first ordering and \texttt{courtyard\_fallback} + Guard~5 mask, simple \texttt{Greedy} achieves $\mathbf{0.63\times}$ $[0.48, 0.80]$ Test HPWL ($0.80\times$ Med, $0.89\times$ Large) in $1.25\text{ s}$ on CPU, outperforming both SA-$10\times$ and every neural variant on average wirelength. As analyzed in Section~7, this isolates the large contribution of our ordering and masking harness while showing where learned attention adds value (domain separation and 631-part OOD lookahead).
-    \item \textbf{Zero Placed-Part Overlap \& 0.00\% Tier-4 Fallback:} Every legal method attains $0.00\text{ mm}^2$ placed-part overlap across all 11 boards (the constant $1.16\text{ mm}^2$ raw overlap stems strictly from pre-existing locked-part intersections on \texttt{ethersweep} $5.14\text{ mm}^2$ and \texttt{boatcontrol} $7.57\text{ mm}^2$). Across 3,186 Test+OOD placement steps, Tier-4 \texttt{pad\_hull} fallback fires $\mathbf{0.00\%}$ of the time (Table~\ref{tab:tiers}).
+    \item \textbf{Physics-Informed Residual Unlocks Scale Generalization:} Pure cross-attention without the $\Delta$HPWL residual (\texttt{SCPT-RL ($-$Pot.)}) achieves $1.14\times$ Test $[0.93, 1.37]$ and $2.20\times$ OOD Mega (degrading to $1.45\times$ Test / $2.72\times$ OOD by iter 1,000). Injecting the exact normalized $\Delta$HPWL energy residual (\texttt{SCPT-RL (+Pot., 3s)}, 250 iters) slashes Test HPWL to $\mathbf{0.74\times}$ $[0.63, 0.87]$ across seeds ($0.77\times / 0.71\times / 0.74\times$; $0.50\times$ Small, $0.97\times$ Medium, $1.06\times$ Large) and cuts OOD Mega nearly in half to $\mathbf{1.24\times}$ $[1.08, 1.41]$ ($1.10\times$ [seed 123: $0.94\times$] on 546-part \texttt{ciaa\_acc}, $\mathbf{1.40\times}$ on 631-part \texttt{boatcontrol}), with $\beta_{\text{KL}}=0.08$ reaching $\mathbf{1.15\times}$ OOD ($0.98\times$ \texttt{ciaa\_acc}, $\mathbf{1.34\times}$ \texttt{boatcontrol}).
+    \item \textbf{Paired Win Over SA-Matched (11/11 Boards) and $10.1\times$ Speedup Over SA-$10\times$:} At matched per-board wall-clock (mean $10.39\text{ s}$ GPU vs.\ $10.47\text{ s}$ CPU), 3-seed \texttt{SCPT-RL (+Pot.)} beats SA-matched on \textbf{11/11 boards} (paired ratio $\mathbf{0.701}$ $[0.620, 0.779]$; Test-only $0.746$ $[0.677, 0.811]$, 9/9). Against SA-$10\times$ ($104.67\text{ s}$/board; $595.4\text{ s}$ on \texttt{boatcontrol}), \texttt{SCPT-RL (+Pot., 3s)} ties statistically across all 11 boards (paired ratio $1.024$ $[0.959, 1.093]$) and beats SA-$10\times$ on OOD Mega ($1.24\times$ vs.\ $1.41\times$) at $\mathbf{10.1\times}$ lower wall-clock.
+    \item \textbf{Greedy Baselines Beat RL on In-Distribution Wirelength, While Myopic Shaping Degrades OOD:} Under our identical parent-first ordering and 6-tier + Guard~5 mask, CPU \texttt{Greedy} achieves $\mathbf{0.63\times}$ ($1.38\text{ s}$) and cost-aware \texttt{Greedy-Shaped} achieves $0.65\times$ ($1.58\text{ s}$, paired SCPT/Greedy-Shaped $1.147$ $[1.078, 1.231]$ on Test; $0.83$--$0.87\times$ vs.\ SCPT $1.01\times$ on the 5 Med+Large boards). Crucially, however, adding myopic step costs degrades Greedy on OOD mega-boards ($1.17\times \to 1.29\times$; \texttt{boatcontrol} spikes to $1.71\times$), where 3-seed SCPT-RL ($1.24\times$; \texttt{boatcontrol} $1.40\times$) and $\beta_{\text{KL}}=0.08$ ($1.15\times$; \texttt{boatcontrol} $1.34\times$) outperform it.
+    \item \textbf{Zero Placed-Part Overlap \& 0.00\% Tier-4 Fallback:} Every legal method attains $0.00\text{ mm}^2$ placed-part overlap across all 11 boards (the constant $1.16\text{ mm}^2$ raw overlap stems strictly from pre-existing locked-part intersections on \texttt{ethersweep} $5.14\text{ mm}^2$ and \texttt{boatcontrol} $7.57\text{ mm}^2$). Across 4,779 Test+OOD placement steps, Tier-4 \texttt{pad\_hull} fallback fires $\mathbf{0.00\%}$ of the time (Table~\ref{tab:tiers}).
 \end{enumerate}
 
 \subsection{Common-Net Routing and Unseen RL-PCB Circuits}
-Table~\ref{tab:routing_v6} and Figure~\ref{fig:summary}(c) report deterministic \texttt{pcb\_router} metrics strictly over \textbf{commonly completed nets} on Test (9) plus the \textbf{7 unseen RL-PCB circuits}. \texttt{SCPT-RL (+Pot., $\beta=0.02$)} achieves $98.0\%$ completion (matching native expert $98.3\%$), $\mathbf{0.73\times}$ common-net routed WL (beating SA-matched $0.99\times$, Expert-Legalized $0.98\times$, and matching SA-$10\times$ $0.74\times$), and $\mathbf{1.21\times}$ common-net vias (vs.\ SA-matched $1.96\times$, \texttt{SCPT-RL ($-$Pot.)} $1.98\times$, and Expert-Legalized $1.47\times$). \texttt{Greedy} reaches $0.64\times$ routed WL and $1.06\times$ vias on Test and $0.35\times$ routed WL on the 7 unseen RL-PCB circuits (vs.\ SA-$10\times$ $0.41\times$, SA-matched $0.56\times$, and \texttt{SCPT-RL ($-$Pot.)} $0.72\times$; `+Pot.` evaluation on RL-PCB circuits was omitted in the initial harness and is noted in Limitations).
+Table~\ref{tab:routing} and Figure~\ref{fig:summary}(c) report deterministic \texttt{pcb\_router} metrics strictly over \textbf{commonly completed nets} on Test (9) plus the \textbf{7 strictly unseen RL-PCB circuits}. On Test (9), 3-seed \texttt{SCPT-RL (+Pot.)} achieves $97.5\%$ completion, $\mathbf{0.76\times}$ $[0.64, 0.89]$ common-net routed WL (beating SA-matched $1.02\times$ and Expert-Legalized $0.98\times$, matching SA-$10\times$ $0.74\times$), and $1.54\times$ vias (150-iter 2s: $0.73\times$ WL / $1.21\times$ vias). On the \textbf{7 strictly unseen RL-PCB circuits} (100\% completion, $0.00\text{ mm}^2$ overlap, 100\% Tier-1), 3-seed \texttt{SCPT-RL (+Pot.)} reaches $\mathbf{0.47\times}$ $[0.43, 0.51]$ HPWL and $\mathbf{0.47\times}$ $[0.41, 0.53]$ common-net routed WL in $0.071\text{ s}$ warm---yielding a \textbf{13.9\% routed-WL / 15.2\% HPWL reduction} over per-board time-matched \texttt{SA-matched} ($0.54\times$ routed WL, beating it on \textbf{7/7 circuits}, paired ratio $0.848$ $[0.769, 0.929]$), while \texttt{SA-$10\times$} reaches $0.41\times$, \texttt{Greedy-Shaped} $0.38\times$, and \texttt{Greedy} $0.35\times$. For literature context, Vassallo \& Bajada~\shortcite{vassallo2024learning} reported \textbf{17.4\% (TD3)} and \textbf{21.1\% (SAC)} average post-routing WL reductions over SA-PCB on unseen compact circuits using soft overlap penalties and \texttt{PcbRouter}; direct cross-paper ratios are not strictly comparable because our protocol enforces zero courtyard overlap under hard masks and benchmarks against per-board time-matched masked SA.
 
 \begin{table}[t]
 \centering
-\caption{Deterministic \texttt{pcb\_router} common-net routed WL, common-net vias, and raw completion on Test (9) + unseen RL-PCB circuits (7 boards, excluding 2 training circuits).}
-\label{tab:routing_v6}
+\caption{Deterministic \texttt{pcb\_router} common-net routed WL, common-net vias, and raw completion on Test (9) + unseen RL-PCB circuits (7 boards, 100\% completion across all methods).}
+\label{tab:routing}
 \setlength{\tabcolsep}{2.3pt}
 \footnotesize
 \begin{tabular}{@{}lcccc@{}}
@@ -264,16 +265,17 @@ Expert (native) & $98.3\%$ & $1.00\times$ & $1.00\times$ & $1.00\times$ \\
 Expert (legal.) & $98.2\%$ & $0.98\times$ & $1.47\times$ & $0.98\times$ \\
 Random-Legal (3s) & $97.8\%$ & $1.59\times$ & $2.85\times$ & -- \\
 \textbf{Greedy $\Delta$HPWL} & $97.9\%$ & $\mathbf{0.64\times}$ & $\mathbf{1.06\times}$ & $\mathbf{0.35\times}$ \\
-SA-matched (3s) & $98.6\%$ & $0.99\times$ & $1.96\times$ & $0.56\times$ \\
-SA-$10\times$ (3s) & $98.0\%$ & $0.74\times$ & $1.16\times$ & $0.41\times$ \\
+Greedy-Shaped & $98.2\%$ & $0.69\times$ & $1.55\times$ & $0.38\times$ \\
+SA-matched (3s) & $98.6\%$ & $1.02\times$ & $2.17\times$ & $0.54\times$ \\
+SA-$10\times$ (3s) & $98.2\%$ & $0.74\times$ & $1.31\times$ & $0.41\times$ \\
 \midrule
 SCPT-RL ($-$Pot., 2s) & $98.4\%$ & $1.10\times$ & $1.98\times$ & $0.72\times$ \\
-\textbf{SCPT-RL (+Pot., 2s)} & $98.0\%$ & $\mathbf{0.73\times}$ & $\mathbf{1.21\times}$ & --$^*$ \\
-SCPT-RL (+Pot., $\beta.08$) & $98.1\%$ & $0.79\times$ & $1.39\times$ & --$^*$ \\
+\textbf{SCPT-RL (+Pot., 3s)} & $97.5\%$ & $\mathbf{0.76\times}$ & $1.54\times$ & $\mathbf{0.47\times}$ \\
+SCPT-RL (+Pot., $\beta.08$) & $98.1\%$ & $0.79\times$ & $\mathbf{1.39\times}$ & -- \\
 \bottomrule
 \end{tabular}
 \vspace{1pt}
-{\scriptsize $^*$RL-PCB harness evaluated pre-potential checkpoints; all 7 unseen RL-PCB circuits achieved 100\% net completion across every method.}
+{\scriptsize RL-PCB (7) reports common-net routed WL/expert (100\% completion). SCPT-RL beats SA-matched by 13.9\% routed WL (15.2\% HPWL, 7/7 circuits) at matched time; Vassallo \& Bajada~\shortcite{vassallo2024learning} reported 17.4\% (TD3) / 21.1\% (SAC) vs.\ SA-PCB under soft overlap.}
 \end{table}
 
 \begin{figure*}[t]
@@ -286,39 +288,41 @@ SCPT-RL (+Pot., $\beta.08$) & $98.1\%$ & $0.79\times$ & $1.39\times$ & --$^*$ \\
 \end{figure*}
 
 \subsection{Calibrated 10-Rule Scorecard Across All Methods}
-Applying our pre-hoc calibration criterion (excluding rules where native expert violation rate exceeds $0.40$: orientation inconsistency $0.63$ and protection-order violation $0.47$), Table~\ref{tab:scorecard_v6} compares all methods on the \textbf{10 calibrated rules}. Hard-masked physical rules (edge clearance, keep-outs, HV creepage, mechanical poses) hold at $0.00$ by construction across every legal method. Crucially, adding the $\Delta$HPWL potential and Guard~5 rings repairs the severe electrical regressions seen in the unanchored diagnostic baseline (decap $1.79\times \to \mathbf{1.01\times}$, crystal $2.18\times \to \mathbf{0.84\times}$, diff-pair $2.35\times \to 1.25\times$). Compared to \textbf{Greedy} and \textbf{SA-$10\times$}, \texttt{SCPT-RL (+Pot.)} achieves strictly better \textbf{domain separation} (hull overlap $\mathbf{1.08}$--$1.20\times$ and intrusion $\mathbf{1.04}$--$1.17\times$ vs.\ Greedy $1.34\times/1.30\times$ and SA-$10\times$ $1.28\times/1.28\times$), tighter \textbf{protection} placement ($\mathbf{1.48\times}$ vs.\ Greedy $1.56\times$, SA-$10\times$ $2.18\times$), and tighter \textbf{decoupling} ($\mathbf{1.01\times}$ vs.\ Greedy $1.04\times$, SA-$10\times$ $1.23\times$), whereas Greedy remains ahead on bulk caps ($0.91\times$), crystals ($0.76\times$), and diff-pair asymmetry ($0.87\times$).
+Applying our pre-hoc calibration criterion (excluding rules where native expert violation rate exceeds $0.40$: orientation inconsistency $0.63$ and protection-order violation $0.47$), Table~\ref{tab:scorecard} compares all methods---including the strictly fair \textbf{Greedy-Shaped} control---with exact board counts $n$. Hard-masked physical rules hold at $0.00$ by construction. Comparing \texttt{SCPT-RL (+Pot., 3s)} against true mask-off \texttt{No G5 (01)} shows Guard~5 rings strictly dominate soft PHR penalties on every electrical rule (decap $1.54\times \to 1.29\times$, crystal $1.66\times \to 0.87\times$, diff-pair $2.15\times \to 0.90\times$, protection $1.91\times \to 1.36\times$). Crucially, giving Greedy the exact same CMDP costs (\textbf{Greedy-Shaped}) reveals a sharp split: \texttt{Greedy-Shaped} beats SCPT-RL on myopic per-step rules (domain intrusion $\mathbf{0.72\times}$, decap $\mathbf{0.79\times}$, bulk cap $\mathbf{0.27\times}$, crystal $\mathbf{0.57\times}$), whereas SCPT-RL retains advantages on global hull overlap ($\mathbf{1.08}$--$1.15\times$ vs.\ $1.23\times$, $n=4$), diff-pair asymmetry ($\mathbf{0.90\times}$ vs.\ $1.31\times$, $n=5$), protection ($1.36\times$ vs.\ $1.38\times$, $n=1$), and 631-part OOD HPWL ($1.40\times$ vs.\ $1.71\times$), while \texttt{Greedy-Shaped}'s vias inflate to $1.55\times$ (matching SCPT-RL $1.54\times$).
 
 \begin{table}[t]
 \centering
-\caption{Calibrated 10-rule scorecard (policy $\div$ expert mean, $\downarrow$) on Test+OOD (11 boards). Hard-masked rules hold at $0.00$ by construction.}
-\label{tab:scorecard_v6}
-\setlength{\tabcolsep}{1.8pt}
+\caption{Calibrated 10-rule scorecard (policy $\div$ expert mean, $\downarrow$, with board count $n$) on Test+OOD (11 boards). \texttt{Grd-Shp} minimizes the exact CMDP step cost; \texttt{No G5} disables Guard~5 rings.}
+\label{tab:scorecard}
+\setlength{\tabcolsep}{1.5pt}
 \footnotesize
 \begin{tabular}{@{}lccccc@{}}
 \toprule
-\textbf{Calibrated Rule} & \textbf{Greedy} & \textbf{SA-$10\times$} & \textbf{($-$Pot.)} & \textbf{(+Pot.)} & \textbf{($\beta.08$)} \\
+\textbf{Calibrated Rule ($n$)} & \textbf{Greedy} & \textbf{Grd-Shp} & \textbf{No G5} & \textbf{(+Pot., 3s)} & \textbf{($\beta.08$)} \\
 \midrule
 Edge clr.\ / keep-out / HV & $0.00$ & $0.00$ & $0.00$ & $\mathbf{0.00}$ & $\mathbf{0.00}$ \\
 Mech.\ enclosure pose & $0.00$ & $0.00$ & $0.00$ & $\mathbf{0.00}$ & $\mathbf{0.00}$ \\
-Edge-IO dist.\ to edge & $1.09\times$ & $1.06\times$ & $1.05\times$ & $1.07\times$ & $\mathbf{1.02\times}$ \\
-Prot.\ $\to$ conn.\ dist. & $1.56\times$ & $2.18\times$ & $1.76\times$ & $\mathbf{1.48\times}$ & $1.72\times$ \\
-Bulk cap $\to$ reg/conn & $\mathbf{0.91\times}$ & $2.58\times$ & $2.40\times$ & $1.14\times$ & $1.57\times$ \\
-\textbf{Domain hull overlap} & $1.34\times$ & $1.28\times$ & $1.16\times$ & $1.20\times$ & $\mathbf{1.08\times}$ \\
-\textbf{Domain intrusion rate} & $1.30\times$ & $1.28\times$ & $1.09\times$ & $1.17\times$ & $\mathbf{1.04\times}$ \\
-\textbf{Decap $\to$ IC pwr pin} & $1.04\times$ & $1.23\times$ & $1.23\times$ & $\mathbf{1.01\times}$ & $1.57\times$ \\
-Crystal $\to$ IC pin & $\mathbf{0.76\times}$ & $1.06\times$ & $1.30\times$ & $0.84\times$ & $1.14\times$ \\
-Diff-pair asym. & $\mathbf{0.87\times}$ & $1.27\times$ & $1.31\times$ & $1.25\times$ & $1.34\times$ \\
+Edge-IO dist.\ (8) & $1.09\times$ & $1.07\times$ & $1.04\times$ & $1.05\times$ & $\mathbf{1.02\times}$ \\
+Prot.\ $\to$ conn.\ (1) & $1.56\times$ & $1.38\times$ & $1.91\times$ & $\mathbf{1.36\times}$ & $1.72\times$ \\
+Bulk cap $\to$ reg.\ (5) & $0.91\times$ & $\mathbf{0.27\times}$ & $1.37\times$ & $1.31\times$ & $1.57\times$ \\
+\textbf{Dom.\ hull ov.\ (4)} & $1.34\times$ & $1.23\times$ & $1.43\times$ & $1.15\times$ & $\mathbf{1.08\times}$ \\
+Dom.\ intrusion (4) & $1.30\times$ & $\mathbf{0.72\times}$ & $1.42\times$ & $1.10\times$ & $1.04\times$ \\
+Decap $\to$ IC pin (6) & $1.04\times$ & $\mathbf{0.79\times}$ & $1.54\times$ & $1.29\times^*$ & $1.57\times$ \\
+Crystal $\to$ IC (5) & $0.76\times$ & $\mathbf{0.57\times}$ & $1.66\times$ & $0.87\times$ & $1.14\times$ \\
+\textbf{Diff-pair asym.\ (5)} & $\mathbf{0.87\times}$ & $1.31\times$ & $2.15\times$ & $0.90\times$ & $1.34\times$ \\
 \bottomrule
 \end{tabular}
+\vspace{1pt}
+{\scriptsize $^*$150-iter \texttt{Full (+Pot.)}: $1.01\times$ decap. SA-$10\times$: dom.\ hull $1.33\times$, intr.\ $1.24\times$, decap $1.28\times$, prot.\ $1.61\times$, bulk $2.60\times$.}
 \end{table}
 
-\subsection{Nine Controlled 2-Seed Ablations}
-Table~\ref{tab:ablations} and Figure~\ref{fig:summary}(b) summarize all 9 retrained 2-seed ablations (150 PPO iters each):
+\subsection{Eight Controlled 2-Seed Ablations (9-Variant Matrix)}
+Table~\ref{tab:ablations} and Figure~\ref{fig:summary}(b) summarize all 8 retrained 2-seed ablations against the Full baseline (9 variants total, 150 PPO iters each):
 \begin{itemize}
-    \item \textbf{Exact $\Delta$HPWL Potential (\texttt{09}) Is Essential:} Removing Eq.~\eqref{eq:potential} causes the single largest collapse in the study: Test HPWL degrades $0.73\times \to \mathbf{1.15\times}$ ($+0.42\times$), OOD Mega $1.23\times \to \mathbf{2.22\times}$ ($+0.99\times$), common-net WL $0.73\times \to 1.10\times$, vias $1.21\times \to 1.95\times$, and diff-pair asymmetry $1.25\times \to 2.63\times$.
-    \item \textbf{Data Augmentation, Pair Features, and Distance Bias Drive Routability \& OOD Stability:} Removing $8\times D_4$ augmentation (\texttt{07}) worsens Test HPWL ($0.79\times$), OOD ($1.36\times$), routed WL ($0.80\times$), and vias ($\mathbf{1.63\times}$). Removing 20-dim pair features (\texttt{08}) inflates vias to $\mathbf{1.60\times}$ and bulk/protection distances. Removing multi-scale distance bias (\texttt{06}) degrades OOD stability to $\mathbf{1.43\times}$ (seed 42 spikes to $1.78\times$) and decap to $\mathbf{1.81\times}$. Removing the GNN (\texttt{04}) or null slot (\texttt{05}) has minor HPWL impact once the $\Delta$HPWL potential is present, yet both inflate common-net vias ($1.21\times \to 1.42\times$).
-    \item \textbf{KL Anchoring Trade-Off (\texttt{02} vs.\ \texttt{03}):} Increasing $\beta_{\text{KL}}$ from $0.02$ to $0.08$ trades modest Test HPWL ($0.73\times \to 0.78\times$) for improved domain separation ($1.20\times \to 1.08\times$ hull overlap; $1.17\times \to 1.04\times$ intrusion) and the best OOD Mega HPWL ($\mathbf{1.15\times}$, with \texttt{boatcontrol} improving from $1.57\times \to 1.34\times$).
-    \item \textbf{Soft Decap Audit Caveat (\texttt{01}):} Training \texttt{01} without rings still worsened decap ($1.30\times$ vs.\ $1.01\times$), though we transparently note that the unified evaluator loaded the master config with Guard~5 rings active at test time (confirmed by \texttt{boatcontrol} firing 32 Tier-1b ring steps), so true mask-off evaluation of \texttt{01} remains required for a strict hard-vs.-soft claim.
+    \item \textbf{Exact $\Delta$HPWL Potential (\texttt{09}) Is Essential:} Removing Eq.~\eqref{eq:potential} causes the single largest collapse: Test HPWL degrades $0.73\times \to \mathbf{1.15\times}$ ($+0.42\times$), OOD Mega $1.23\times \to \mathbf{2.22\times}$ ($+0.99\times$), common-net WL $0.73\times \to 1.10\times$, vias $1.21\times \to 1.95\times$, and diff-pair $1.25\times \to 2.63\times$.
+    \item \textbf{Guard~5 Hard Rings Beat Soft PHR Penalties on Identical Rules (\texttt{01}):} Evaluating ablation \texttt{01} under its true mask-off config (\texttt{enforce\_parent\_rings=false}, 100.0\% Tier-1) causes the \emph{second largest} collapse across every metric (paired SCPT/\texttt{01} ratio $\mathbf{0.691}$ $[0.621, 0.757]$, winning \textbf{11/11 boards}): Test HPWL regresses $0.73\times \to \mathbf{1.04\times}$, OOD $1.23\times \to \mathbf{2.09\times}$, vias $1.21\times \to \mathbf{2.08\times}$, decap $1.01\times \to \mathbf{1.54\times}$, crystal $0.84\times \to \mathbf{1.66\times}$, and diff-pair $1.25\times \to \mathbf{2.15\times}$.
+    \item \textbf{Augmentation, Pair Features, Distance Bias, and Via Stabilizers:} Removing $8\times D_4$ (\texttt{07}) worsens Test ($0.79\times$), OOD ($1.36\times$), and vias ($\mathbf{1.63\times}$). Removing pair features (\texttt{08}) inflates vias to $\mathbf{1.60\times}$. Removing distance bias (\texttt{06}) degrades OOD to $\mathbf{1.43\times}$ and decap to $\mathbf{1.81\times}$. Candidly, removing GNN (\texttt{04}: $0.72\times$) or null slot (\texttt{05}: $0.71\times$) yields no HPWL degradation once Eq.~\eqref{eq:potential} is active; their measured benefit is strictly in common-net via stability ($1.21\times \to 1.42\times$).
+    \item \textbf{KL Anchoring Trade-Off (\texttt{02} vs.\ \texttt{03}):} Increasing $\beta_{\text{KL}}$ ($0.02 \to 0.08$) trades modest Test HPWL ($0.73\times \to 0.78\times$) for lower domain overlap ($1.08\times / 1.04\times$) and best OOD Mega HPWL ($\mathbf{1.15\times}$, \texttt{boatcontrol} $\mathbf{1.34\times}$).
 \end{itemize}
 
 \begin{table}[t]
@@ -333,7 +337,7 @@ Table~\ref{tab:ablations} and Figure~\ref{fig:summary}(b) summarize all 9 retrai
 \midrule
 \textbf{Full (+Pot., $\beta=0.02$)} & $0.73\times$ & $1.23\times$ & $0.73\times$ & $1.21\times$ & $\mathbf{1.01\times}$ \\
 \midrule
-01 Soft decap (train no-ring)$^*$ & $0.71\times$ & $1.19\times$ & $0.74\times$ & $1.14\times$ & $1.30\times$ \\
+\textbf{01 No Guard 5 (soft, off)} & $\mathbf{1.04\times}$ & $\mathbf{2.09\times}$ & $\mathbf{0.97\times}$ & $\mathbf{2.08\times}$ & $\mathbf{1.54\times}$ \\
 03 Stronger KL ($\beta=0.08$) & $0.78\times$ & $\mathbf{1.15\times}$ & $0.79\times$ & $1.39\times$ & $1.57\times$ \\
 \midrule
 04 No GNN (\texttt{layers=0}) & $0.72\times$ & $1.29\times$ & $0.71\times$ & $1.42\times$ & $1.12\times$ \\
@@ -344,8 +348,6 @@ Table~\ref{tab:ablations} and Figure~\ref{fig:summary}(b) summarize all 9 retrai
 \textbf{09 No $\Delta$HPWL potential} & $\mathbf{1.15\times}$ & $\mathbf{2.22\times}$ & $\mathbf{1.10\times}$ & $\mathbf{1.95\times}$ & $1.18\times$ \\
 \bottomrule
 \end{tabular}
-\vspace{1pt}
-{\scriptsize $^*$Trained with \texttt{enforce\_parent\_rings=false} but evaluated under the shared master mask (see Section~7).}
 \end{table}
 
 % ============================================================================
@@ -356,19 +358,19 @@ Table~\ref{tab:ablations} and Figure~\ref{fig:summary}(b) summarize all 9 retrai
 \centering
 \includegraphics[width=\textwidth]{figures/fig_layout_gw_crop.jpg}\\[3pt]
 \includegraphics[width=\textwidth]{figures/fig_layout_ciaa_crop.jpg}
-\caption{Qualitative greedy layouts from the pre-potential diagnostic baseline on \texttt{gw} (165 parts, top) and untouched OOD \texttt{ciaa\_acc} (566 parts, bottom), illustrating how hard courtyard masking eliminates native expert overlap ($48/16\text{ mm}^2 \to 0\text{ mm}^2$) while highlighting the off-center collapse ($1.70\times$) that the $\Delta$HPWL residual subsequently resolves ($0.96\times$ on \texttt{ciaa\_acc}).}
+\caption{Pre-potential diagnostic layouts on \texttt{gw} (165 parts, top) and OOD \texttt{ciaa\_acc} (566 parts, bottom): hard courtyard masking removes native overlap ($48/16\text{ mm}^2 \to 0\text{ mm}^2$) while exposing the off-center collapse ($1.70\times$) that motivated adding Eq.~\eqref{eq:potential} (quantitatively reducing \texttt{ciaa\_acc} to $1.10\times$ [seed 123: $0.94\times$]).}
 \label{fig:layouts}
 \end{figure*}
 
-\paragraph{Why Greedy min-$\Delta$HPWL Beats Learned Residuals on Average Wirelength---and Where SCPT-RL Wins.}
-Evaluating \texttt{Greedy} under our exact mask and parent-first ordering yields a critical insight: \textbf{parent-first ordering + Guard~5 rings + exact 1-step $\Delta$HPWL already solves most wirelength minimization} ($0.63\times$ Test HPWL, $0.64\times$ routed WL, $1.06\times$ vias in $1.25\text{ s}$ on CPU). Four mechanisms explain why \texttt{SCPT-RL (+Pot.)} ($0.73\times$) stops short of Greedy despite Eq.~\eqref{eq:potential}: (1) BC pretraining initializes $\beta$ from human layouts ($\sim 1.59\times$ longer than Greedy) with $\sigma=1.5$-cell smoothing, capping $\beta$; (2) board-diagonal normalization compresses near-optimal logit gaps to $O(0.02\beta)$, easily overridden by $\ell_{\text{attn}}$; (3) permanent KL anchoring ($\beta_{\text{KL}}\in\{0.02, 0.08\}$, target KL $0.015$, $\text{lr}=6\times 10^{-5}$) resists sharpening $\beta$ beyond $\pi_{\text{BC},0}$; and (4) spread, Tier-2, and Lagrangian terms explicitly trade raw HPWL for non-HPWL goals. Consequently, \texttt{SCPT-RL (+Pot.)} beats Greedy on non-myopic criteria: \textbf{domain separation} ($1.08$--$1.20\times$ hull / $1.04$--$1.17\times$ intrusion vs.\ $1.34\times/1.30\times$), \textbf{protection} ($1.48\times$ vs.\ $1.56\times$), \textbf{decap} ($1.01\times$ vs.\ $1.04\times$), and \textbf{631-part OOD lookahead} on \texttt{boatcontrol} ($1.34\times$ [seed 42: $1.16\times$] vs.\ Greedy $1.57\times$ and SA-$10\times$ $1.48\times$).
+\paragraph{Why Greedy Baselines Beat RL In-Distribution---and Where Myopic Shaping Breaks Down.}
+Evaluating both \texttt{Greedy} ($0.63\times$, $1.38\text{ s}$) and cost-aware \texttt{Greedy-Shaped} ($0.65\times$, $1.58\text{ s}$) under our exact mask and parent-first ordering yields our central empirical lesson: \textbf{parent-first ordering + 6-tier/Guard~5 masking + exact 1-step costs already solve most in-distribution wirelength and myopic rule objectives} (with \texttt{Greedy-Shaped} reaching $0.72\times$ intrusion, $0.79\times$ decap, $0.27\times$ bulk cap, and $0.57\times$ crystal). Four mechanisms keep \texttt{SCPT-RL (+Pot.)} ($0.74\times$) behind Greedy on in-distribution HPWL: (1) BC pretraining initializes $\beta$ from human layouts ($\sim 1.59\times$ longer than Greedy) with $\sigma=1.5$-cell smoothing; (2) diagonal normalization compresses near-optimal logit gaps to $O(0.02\beta)$; (3) permanent KL anchoring resists sharpening $\beta$ beyond $\pi_{\text{BC},0}$; and (4) PPO trades raw HPWL for global multi-objective stability. Conversely, myopic shaping exhibits clear side effects: \texttt{Greedy-Shaped} inflates common-net vias ($1.06\times \to 1.55\times$), degrades diff-pair asymmetry ($0.87\times \to 1.31\times$ vs.\ SCPT $0.90\times$), leaves larger domain hull overlap ($1.23\times$ vs.\ SCPT $1.08$--$1.15\times$), and regresses on strictly fresh 631-part \texttt{boatcontrol} ($1.71\times$ vs.\ SCPT $1.40\times$ / $\beta.08$ $1.34\times$).
 
 \paragraph{Mask Relaxation Audit and Scale Behavior.}
-Figure~\ref{fig:layouts} illustrates how hard masking eliminates native overlap on \texttt{gw} and \texttt{ciaa\_acc} while pre-potential attention suffered off-center drift ($1.70\times$ on \texttt{ciaa\_acc}); adding the $\Delta$HPWL residual cuts \texttt{ciaa\_acc} to $0.96\times$ (beating native expert HPWL with $0.00\text{ mm}^2$ overlap). Table~\ref{tab:tiers} audits exact Tier 1--4 firing across all 3,186 Test+OOD steps: Tier~1 holds on $100.0\%$ of Test steps, $99.91\%$ of \texttt{ciaa\_acc}, and $95.09\%$ of \texttt{boatcontrol}, with only minor Guard~5 ring relaxations (T1b/T1c) and **0.00\% Tier-2/3/4 fallback**.
+Figure~\ref{fig:layouts} shows the pre-potential diagnostic layouts on \texttt{gw} and \texttt{ciaa\_acc} where hard masking eliminated native overlap ($48/16\text{ mm}^2 \to 0\text{ mm}^2$) while off-center drift ($1.70\times$) motivated Eq.~\eqref{eq:potential}. Table~\ref{tab:tiers} audits exact Tier 1--4 firing across all 4,779 Test+OOD steps: Tier~1 holds on $100.0\%$ of Test and \texttt{ciaa\_acc} steps and $94.24\%$ of \texttt{boatcontrol}, with only minor Guard~5 ring relaxations (T1b/T1c) and \textbf{0.00\% Tier-2/3/4 fallback}.
 
 \begin{table}[t]
 \centering
-\caption{Measured \texttt{courtyard\_fallback} + Guard~5 step firing rates (\%) for \texttt{SCPT-RL (+Pot., 2s)} across Test (832 steps), \texttt{ciaa\_acc} (1,092), and \texttt{boatcontrol} (1,262).}
+\caption{Measured \texttt{courtyard\_fallback} + Guard~5 step firing rates (\%) for 3-seed \texttt{SCPT-RL (+Pot.)} across Test (1,248 steps), \texttt{ciaa\_acc} (1,638), and \texttt{boatcontrol} (1,893).}
 \label{tab:tiers}
 \setlength{\tabcolsep}{2.5pt}
 \footnotesize
@@ -376,9 +378,9 @@ Figure~\ref{fig:layouts} illustrates how hard masking eliminates native overlap 
 \toprule
 \textbf{Tier} & \textbf{Active Constraints} & \textbf{Test} & \textbf{ciaa} & \textbf{boat} \\
 \midrule
-\textbf{T1} & Full DRC + $1\times$ Guard~5 rings & $100.00$ & $99.91$ & $95.09$ \\
-\textbf{T1b} & Full DRC + $2\times$ Guard~5 rings & $0.00$ & $0.09$ & $3.96$ \\
-\textbf{T1c} & Full DRC (rings relaxed) & $0.00$ & $0.00$ & $0.95$ \\
+\textbf{T1} & Full DRC + $1\times$ Guard~5 rings & $100.00$ & $100.00$ & $94.24$ \\
+\textbf{T1b} & Full DRC + $2\times$ Guard~5 rings & $0.00$ & $0.00$ & $4.07$ \\
+\textbf{T1c} & Full DRC (rings relaxed) & $0.00$ & $0.00$ & $1.69$ \\
 \textbf{T2} & Keep-outs + courtyard $\cap$ pad & $0.00$ & $0.00$ & $0.00$ \\
 \textbf{T3} & Courtyard $\cap$ pad only & $0.00$ & $0.00$ & $0.00$ \\
 \textbf{T4} & \texttt{pad\_hull} fallback (0 deadlocks) & $\mathbf{0.00}$ & $\mathbf{0.00}$ & $\mathbf{0.00}$ \\
@@ -386,14 +388,14 @@ Figure~\ref{fig:layouts} illustrates how hard masking eliminates native overlap 
 \end{tabular}
 \end{table}
 
-\paragraph{Limitations \& Next Experiments.}
-Five limitations bound our claims: (1) `+Pot.` runs currently span 2 seeds at 150 PPO iters (while 1,000-iter runs preceded Eq.~\eqref{eq:potential}); extending `+Pot.` to 3 seeds at 250--300 iters is an immediate next step; (2) ablation \texttt{01} must be re-evaluated with \texttt{enforce\_parent\_rings=false} at test time to isolate hard rings vs.\ soft \texttt{c\_decap}; (3) unseen-7 RL-PCB circuits should be re-evaluated with `+Pot.`; (4) discrete 4-orientation grids exclude arbitrary angles; and (5) because Greedy already dominates 1-step wirelength, future RL rewards should directly target congestion, vias, and domain isolation.
+\paragraph{Limitations.}
+Five limitations bound our claims: (1) the 9 test boards and \texttt{ciaa\_acc} came from an earlier held-out diagnostic pool (\texttt{boatcontrol} is strictly fresh), so evaluation on brand-new external repos is needed; (2) neural inference runs on GPU while Greedy/SA run on CPU; (3) component ablations (\texttt{01}--\texttt{09}) use 2 seeds at 150 iters, and RL-PCB's TD3/SAC agent was compared via its published 17.4\%/21.1\% gains rather than re-executed under our mask; (4) \texttt{pcb\_router} caps at $\le 250$ parts (leaving 500+-part routed WL and native KiCad DRC unverified), and discrete 4-orientation grids exclude arbitrary angles; and (5) HPWL $<1.0\times$ does not capture all expert manufacturability trade-offs, motivating congestion- and DRC-aware RL rewards.
 
 % ============================================================================
 \section{Conclusion}
 % ============================================================================
 
-We presented \textbf{SCPT-RL}, a constructive Sparse Coupled Placement Transformer for multi-domain KiCad PCB placement. On a strictly disjoint 78-board benchmark (3--677 parts) under identical hard masks, adding a physics-informed exact $\Delta$HPWL energy residual cuts untouched Test HPWL from $1.14\times$ to $0.73\times$ ($[0.61, 0.86]$) and OOD mega-board HPWL from $2.20\times$ to $1.15$--$1.23\times$ with zero placed-part overlap and 0.00\% Tier-4 fallback---beating matched-time SA by 25\% (49\% OOD) and matching SA-$10\times$ at $9.8\times$ lower wall-clock. Crucially, our external baseline audit shows greedy min-$\Delta$HPWL under our ordering and mask reaches $0.63\times$ HPWL in $1.25\text{ s}$, pinpointing where learned RL adds complementary value---mixed-signal domain separation, protection, and 631-part OOD lookahead---and motivating congestion-aware residual RL. Code, configs, manifests, and notebooks will be released upon publication.
+We presented \textbf{SCPT-RL}, a constructive Sparse Coupled Placement Transformer with 6-tier courtyard and Guard~5 parent-ring masking for multi-domain KiCad PCB placement. Across 78 KiCad boards (3--677 parts) and 7 unseen RL-PCB circuits under identical masks, 3-seed SCPT-RL reaches $0.74\times$ Test HPWL, $0.76\times$ routed WL, $1.24\times$ OOD HPWL, $0.47\times$ RL-PCB routed WL, zero placed-part overlap, and 0.00\% Tier-4 fallback---beating per-board time-matched SA on 11/11 KiCad boards ($0.701$ $[0.620, 0.779]$) and 7/7 RL-PCB circuits ($0.848$ $[0.769, 0.929]$) while matching SA-$10\times$ at $10.1\times$ speedup. Ablations confirm the $\Delta$HPWL residual ($+0.42\times / +0.99\times$) and show Guard~5 hard rings beat soft PHR penalties on identical rules (11/11 boards, $0.691$ $[0.621, 0.757]$). Equally, our baseline audit proves that parent-first ordering and hard masking enable 1.38--1.58\,s CPU greedy baselines (HPWL-only and cost-shaped) to dominate in-distribution wirelength ($0.63$--$0.65\times$) and myopic step rules, while SCPT-RL avoids myopic OOD degradation on 631-part \texttt{boatcontrol} ($1.40\times$ vs.\ $1.71\times$)---pointing future RL toward non-myopic congestion and multi-domain routing objectives. Code and configs will be released upon publication.
 
 % ============================================================================
 % REFERENCES & APPENDIX (Excluded from 7-page body limit)
@@ -405,24 +407,24 @@ We presented \textbf{SCPT-RL}, a constructive Sparse Coupled Placement Transform
 \clearpage
 \appendix
 \section{Hyperparameters and Reproducibility}
-Table~\ref{tab:hparams_v6} documents \texttt{configs/kaggle\_ijcai.yaml} (4,863,769 params, T4 \texttt{fp16} train / strict \texttt{fp32} logits \& eval).
+Table~\ref{tab:hparams} documents \texttt{configs/kaggle\_ijcai.yaml} (4,865,306 params, T4 \texttt{fp16} train / strict \texttt{fp32} logits \& eval).
 
 \begin{table}[h]
 \centering
 \caption{SCPT-RL master configuration (\texttt{configs/kaggle\_ijcai.yaml}).}
-\label{tab:hparams_v6}
+\label{tab:hparams}
 \setlength{\tabcolsep}{4pt}
 \footnotesize
 \begin{tabular}{@{}ll@{}}
 \toprule
 \textbf{Parameter} & \textbf{Value} \\
 \midrule
-Model (4.86M params) & $d=256$; 2 GNN MP; $4\times 8$ cross-attn; 4 rots \\
+Model (4.87M params) & $d=256$; 2 GNN MP; $4\times 8$ cross-attn; 4 rots \\
 $\Delta$HPWL residual & \texttt{use\_hpwl\_potential=true}, $\beta_0=\mathrm{softplus}(0.5)$ \\
 Splits (78 boards) & 58 train | 9 val | 9 test | 2 OOD (566, 677) \\
 Guard 5 rings (mm) & decap 8.0, xtal 10.0, prot 14.0, diff-pair 12.0 \\
 BC warm-start & $8\times D_4$, $\sigma=1.5$, AdamW $3\times 10^{-4}$, pat.\ 5 \\
-PPO-AL & $\text{lr}=6\times 10^{-5}$, \texttt{fp16} train / \texttt{fp32} eval, mb 32 \\
+PPO-AL & $\text{lr}=6\times 10^{-5}$, \texttt{fp16} train / \texttt{fp32} eval; 250i (3s) / 150i (abl.) \\
 Anchoring & $\beta_{\text{KL}}\in\{0.02, 0.08\}$ (iter-0 locked) \\
 Tightened budgets & clr $0.001$, decap $0.04$, prot $0.07$, dom $0.18$ \\
 \bottomrule
@@ -430,30 +432,30 @@ Tightened budgets & clr $0.001$, decap $0.04$, prot $0.07$, dom $0.18$ \\
 \end{table}
 
 \section{Per-Board Test + OOD Results \& Tier 4 Audit}
-Table~\ref{tab:perboard} reports per-board HPWL ratios to native expert on all 9 untouched Test and 2 OOD Mega boards alongside Tier-4 fallback counts (0 across every board).
+Table~\ref{tab:perboard} reports per-board HPWL ratios to native expert on all 9 held-out Test and 2 OOD Mega boards alongside Tier-4 fallback counts (0 across every board).
 
 \begin{table}[h]
 \centering
-\caption{Per-board untouched Test (9) + OOD (2) HPWL/expert ratios ($N_{\text{pl}}$ = placeable parts) and Tier-4 fallback steps.}
+\caption{Per-board held-out Test (9) + OOD (2) HPWL/expert ratios ($N_{\text{pl}}$ = placeable parts) and Tier-4 fallback steps.}
 \label{tab:perboard}
 \setlength{\tabcolsep}{2.0pt}
 \footnotesize
 \begin{tabular}{@{}lrccccc@{}}
 \toprule
-\textbf{Board} & $N_{\text{pl}}$ & \textbf{Greedy} & \textbf{SA-$10\times$} & \textbf{(+Pot.)} & \textbf{($\beta.08$)} & \textbf{T4} \\
+\textbf{Board} & $N_{\text{pl}}$ & \textbf{Greedy} & \textbf{Grd-Shp} & \textbf{SA-$10\times$} & \textbf{(+Pot., 3s)} & \textbf{T4} \\
 \midrule
-\texttt{tc\_logger\_max232} & 5 & $0.36\times$ & $0.42\times$ & $0.44\times$ & $0.43\times$ & 0 \\
-\texttt{tc\_logger\_silabs} & 8 & $0.47\times$ & $0.38\times$ & $0.53\times$ & $0.57\times$ & 0 \\
-\texttt{voltage\_dl\_afe} & 9 & $0.41\times$ & $0.41\times$ & $0.41\times$ & $0.43\times$ & 0 \\
-\texttt{MOD-RTC2\_Rev\_A} & 7 & $0.56\times$ & $0.68\times$ & $0.65\times$ & $0.58\times$ & 0 \\
-\texttt{b-parasite} & 28 & $0.52\times$ & $0.76\times$ & $0.91\times$ & $1.51\times$ & 0 \\
-\texttt{TinyFPGA-BX} & 39 & $0.93\times$ & $1.04\times$ & $0.97\times$ & $1.17\times$ & 0 \\
-\texttt{twonkie} & 56 & $1.05\times$ & $0.95\times$ & $1.05\times$ & $0.89\times$ & 0 \\
-\texttt{ethersweep} & 93 & $1.14\times$ & $1.27\times$ & $1.26\times$ & $1.42\times$ & 0 \\
-\texttt{tokay-lite-pcb} & 171 & $0.70\times$ & $0.85\times$ & $0.77\times$ & $0.80\times$ & 0 \\
+\texttt{tc\_logger\_max232} & 5 & $0.36\times$ & $0.36\times$ & $0.40\times$ & $0.37\times$ & 0 \\
+\texttt{tc\_logger\_silabs} & 8 & $0.47\times$ & $0.48\times$ & $0.44\times$ & $0.54\times$ & 0 \\
+\texttt{voltage\_dl\_afe} & 9 & $0.41\times$ & $0.41\times$ & $0.40\times$ & $0.46\times$ & 0 \\
+\texttt{MOD-RTC2\_Rev\_A} & 7 & $0.56\times$ & $0.56\times$ & $0.69\times$ & $0.70\times$ & 0 \\
+\texttt{b-parasite} & 28 & $0.52\times$ & $0.63\times$ & $0.79\times$ & $0.91\times$ & 0 \\
+\texttt{TinyFPGA-BX} & 39 & $0.93\times$ & $0.95\times$ & $1.00\times$ & $0.97\times$ & 0 \\
+\texttt{twonkie} & 56 & $1.05\times$ & $0.94\times$ & $0.95\times$ & $1.04\times$ & 0 \\
+\texttt{ethersweep} & 93 & $1.14\times$ & $1.34\times$ & $1.30\times$ & $1.41\times$ & 0 \\
+\texttt{tokay-lite-pcb} & 171 & $0.70\times$ & $0.65\times$ & $0.83\times$ & $0.80\times$ & 0 \\
 \midrule
-\texttt{ciaa\_acc} (OOD) & 546 & $0.87\times$ & $1.30\times$ & $0.96\times$ & $0.98\times$ & 0 \\
-\texttt{boatcontrol} (OOD) & 631 & $1.57\times$ & $1.48\times$ & $1.57\times$ & $\mathbf{1.34\times}$ & 0 \\
+\texttt{ciaa\_acc} (OOD) & 546 & $0.87\times$ & $0.98\times$ & $1.33\times$ & $1.10\times$ & 0 \\
+\texttt{boatcontrol} (OOD) & 631 & $1.57\times$ & $1.71\times$ & $1.50\times$ & $\mathbf{1.40\times}$ & 0 \\
 \bottomrule
 \end{tabular}
 \end{table}

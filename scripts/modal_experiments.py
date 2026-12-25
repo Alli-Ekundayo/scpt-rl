@@ -444,6 +444,325 @@ def run_rl_pcb_baselines(force: bool = False) -> dict[str, Any]:
     }
 
 
+@app.function(
+    image=image,
+    cpu=4.0,
+    memory=16384,
+    timeout=3600,
+    volumes=VOLUMES,
+)
+def run_greedy_shaped_cpu() -> dict[str, Any]:
+    """Run cost-aware greedy_shaped alongside expert & greedy on Test+OOD and unseen-7 RL-PCB (CPU)."""
+    _ensure_dataset()
+    runs_vol.reload()
+    out_dir = Path(MOUNT_DIR) / "results"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Test (9) + OOD (2)
+    out_test_json = out_dir / "greedy_shaped_test_ood.json"
+    out_test_md = out_dir / "greedy_shaped_test_ood.md"
+    t0 = time.time()
+    _run_cmd(
+        [
+            "python3", "scripts/eval_baselines.py",
+            "--config", "configs/kaggle_ijcai.yaml",
+            "--split", "test_ood",
+            "--methods", "expert", "greedy", "greedy_shaped",
+            "--route", "--route-iterations", "4", "--route-grid-scale", "2",
+            "--output", str(out_test_json),
+            "--summary-md", str(out_test_md),
+        ],
+        log_path=out_dir / "stdout_greedy_shaped_test_ood.log",
+    )
+    t_test = round(time.time() - t0, 1)
+
+    # 2. Strictly unseen 7 RL-PCB circuits (exclude PModBoard & bistable_oscillator in train)
+    rl_all = _ensure_rl_pcb_boards()
+    rl_unseen7 = [
+        b for b in rl_all
+        if "PModBoard" not in Path(b).name and "bistable_oscillator" not in Path(b).name
+    ]
+    out_rl_json = out_dir / "greedy_shaped_rl_pcb_unseen7.json"
+    out_rl_md = out_dir / "greedy_shaped_rl_pcb_unseen7.md"
+    t_rl = 0.0
+    if rl_unseen7:
+        t1 = time.time()
+        _run_cmd(
+            [
+                "python3", "scripts/eval_baselines.py",
+                "--config", "configs/kaggle_ijcai.yaml",
+                "--boards", *rl_unseen7,
+                "--methods", "expert", "greedy", "greedy_shaped",
+                "--route", "--route-iterations", "4", "--route-grid-scale", "2",
+                "--output", str(out_rl_json),
+                "--summary-md", str(out_rl_md),
+            ],
+            log_path=out_dir / "stdout_greedy_shaped_rl_pcb.log",
+        )
+        t_rl = round(time.time() - t1, 1)
+
+    runs_vol.commit()
+    return {
+        "wall_test_ood_s": t_test,
+        "wall_rl_pcb_s": t_rl,
+        "n_rl_unseen": len(rl_unseen7),
+        "test_ood_md": out_test_md.read_text() if out_test_md.exists() else "",
+        "test_ood_json": json.loads(out_test_json.read_text()) if out_test_json.exists() else {},
+        "rl_pcb_md": out_rl_md.read_text() if out_rl_md.exists() else "",
+        "rl_pcb_json": json.loads(out_rl_json.read_text()) if out_rl_json.exists() else {},
+    }
+
+
+SCPT_PER_BOARD_BUDGETS_S: dict[str, float] = {
+    "tc_logger_max232": 0.050,
+    "MOD-RTC2_Rev_A": 0.071,
+    "tc_logger_silabs": 0.073,
+    "voltage_datalogger_afe": 0.078,
+    "b-parasite__parasite": 0.879,
+    "TinyFPGA-BX": 0.571,
+    "twonkie": 0.867,
+    "ethersweep": 3.186,
+    "tokay-lite-pcb__ai-camera-rev3": 7.007,
+    "ciaa_acc": 42.826,
+    "boatcontrol": 59.555,
+}
+
+BLIND_TEST_CANDIDATE_REPOS: list[tuple[str, str]] = [
+    ("greatscottgadgets__hackrf", "https://github.com/greatscottgadgets/hackrf.git"),
+    ("greatscottgadgets__greatfet", "https://github.com/greatscottgadgets/greatfet.git"),
+    ("greatscottgadgets__ubertooth", "https://github.com/greatscottgadgets/ubertooth.git"),
+    ("FPGAwars__Alhambra-II-FPGA", "https://github.com/FPGAwars/Alhambra-II-FPGA.git"),
+    ("LibreSolar__mppt-2420-hc", "https://github.com/LibreSolar/mppt-2420-hc.git"),
+    ("solokeys__solo1", "https://github.com/solokeys/solo1.git"),
+    ("joeycastillo__Sensor-Watch", "https://github.com/joeycastillo/Sensor-Watch.git"),
+    ("Diodes-Delight__Piunora-Hardware", "https://github.com/Diodes-Delight/Piunora-Hardware.git"),
+    ("Edgeberry__Edgeberry-Baseboard", "https://github.com/Edgeberry/Edgeberry-Baseboard.git"),
+    ("esp-rs__esp-rust-board", "https://github.com/esp-rs/esp-rust-board.git"),
+    ("devanlai__dap42", "https://github.com/devanlai/dap42.git"),
+    ("im-tomu__fomu-hardware", "https://github.com/im-tomu/fomu-hardware.git"),
+    ("rocketscream__TinyReflowController", "https://github.com/rocketscream/TinyReflowController.git"),
+    ("ploopyco__nano-2-trackball", "https://github.com/ploopyco/nano-2-trackball.git"),
+    ("AngelLM__ThorControlPCB", "https://github.com/AngelLM/ThorControlPCB.git"),
+]
+
+
+@app.function(
+    image=image,
+    cpu=4.0,
+    memory=16384,
+    timeout=7200,
+    volumes=VOLUMES,
+)
+def run_batch_a1_greedy_init_sa_cpu() -> dict[str, Any]:
+    """Batch A1: Greedy-init SA (matched & 10x, 3 seeds) + exact move throughput on Test+OOD."""
+    _ensure_dataset()
+    runs_vol.reload()
+    out_dir = Path(MOUNT_DIR) / "results" / "batch_a"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    budget_file = out_dir / "scpt_budgets.json"
+    budget_file.write_text(json.dumps(SCPT_PER_BOARD_BUDGETS_S, indent=2))
+
+    out_json = out_dir / "sa_greedy_init_test_ood.json"
+    out_md = out_dir / "sa_greedy_init_test_ood.md"
+    t0 = time.time()
+    _run_cmd(
+        [
+            "python3", "scripts/eval_baselines.py",
+            "--config", "configs/kaggle_ijcai.yaml",
+            "--split", "test_ood",
+            "--methods", "expert", "greedy", "sa_matched", "sa_10x",
+            "--seeds", "42", "123", "456",
+            "--sa-init", "greedy",
+            "--sa-budget-json", str(budget_file),
+            "--route", "--route-iterations", "4", "--route-grid-scale", "2",
+            "--output", str(out_json),
+            "--summary-md", str(out_md),
+        ],
+        log_path=out_dir / "stdout_a1_greedy_init_sa.log",
+    )
+    runs_vol.commit()
+    return {
+        "wall_s": round(time.time() - t0, 1),
+        "md": out_md.read_text() if out_md.exists() else "",
+        "json": json.loads(out_json.read_text()) if out_json.exists() else {},
+    }
+
+
+@app.function(
+    image=image,
+    cpu=4.0,
+    memory=16384,
+    timeout=3600,
+    volumes=VOLUMES,
+)
+def run_batch_a2_ring_controls_cpu() -> dict[str, Any]:
+    """Batch A2: Greedy without Guard 5 rings + decap ring-radius sweep {4, 8, 12} mm on Test+OOD."""
+    _ensure_dataset()
+    runs_vol.reload()
+    out_dir = Path(MOUNT_DIR) / "results" / "batch_a"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+
+    arms = [
+        ("greedy_no_rings", ["--no-parent-rings"]),
+        ("greedy_ring_4mm", ["--decap-ring-mm", "4.0"]),
+        ("greedy_ring_8mm", ["--decap-ring-mm", "8.0"]),
+        ("greedy_ring_12mm", ["--decap-ring-mm", "12.0"]),
+    ]
+    results: dict[str, Any] = {}
+    for name, extra_flags in arms:
+        oj = out_dir / f"{name}.json"
+        om = out_dir / f"{name}.md"
+        _run_cmd(
+            [
+                "python3", "scripts/eval_baselines.py",
+                "--config", "configs/kaggle_ijcai.yaml",
+                "--split", "test_ood",
+                "--methods", "expert", "greedy", "greedy_shaped",
+                "--route", "--route-iterations", "4", "--route-grid-scale", "2",
+                *extra_flags,
+                "--output", str(oj),
+                "--summary-md", str(om),
+            ],
+            log_path=out_dir / f"stdout_a2_{name}.log",
+        )
+        results[name] = {
+            "md": om.read_text() if om.exists() else "",
+            "json": json.loads(oj.read_text()) if oj.exists() else {},
+        }
+    runs_vol.commit()
+    return {"wall_s": round(time.time() - t0, 1), "arms": results}
+
+
+@app.function(
+    image=image,
+    cpu=4.0,
+    memory=16384,
+    timeout=3600,
+    volumes=VOLUMES,
+)
+def run_batch_a3_blind_test_cpu() -> dict[str, Any]:
+    """Batch A3: Fetch & validate 8-10 strictly fresh unseen KiCad boards + run CPU baselines."""
+    import shutil
+    import tempfile
+    from scpt.env.pcb_env import PcbPlacementEnv, env_config_from_ns
+    from scpt.utils import load_cfg
+
+    _ensure_dataset()
+    runs_vol.reload()
+    cfg = load_cfg("configs/kaggle_ijcai.yaml")
+    env_cfg = env_config_from_ns(cfg.env)
+
+    blind_dir = Path(MOUNT_DIR) / "blind_test_boards"
+    blind_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(MOUNT_DIR) / "results" / "batch_a"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+
+    validated: list[dict[str, Any]] = []
+    board_blobs: dict[str, str] = {}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        for tag, url in BLIND_TEST_CANDIDATE_REPOS:
+            if len(validated) >= 10:
+                break
+            clone_dir = tmp_path / tag
+            try:
+                cp = subprocess.run(
+                    ["git", "clone", "--depth", "1", "--filter=blob:none", "--no-checkout", url, str(clone_dir)],
+                    capture_output=True, text=True, timeout=45,
+                )
+                if cp.returncode != 0:
+                    print(f"[blind] clone failed {tag}: {cp.stderr[:120]}", flush=True)
+                    continue
+                ls = subprocess.run(
+                    ["git", "-C", str(clone_dir), "ls-tree", "-r", "--name-only", "HEAD"],
+                    capture_output=True, text=True, timeout=20,
+                )
+                pcb_files = [
+                    f.strip() for f in ls.stdout.splitlines()
+                    if f.strip().lower().endswith(".kicad_pcb") and "backup" not in f.lower() and "panel" not in f.lower()
+                ]
+                if not pcb_files:
+                    continue
+                # Checkout up to 3 candidate .kicad_pcb files from this repo
+                picked_from_repo = False
+                for rel in pcb_files[:4]:
+                    co = subprocess.run(
+                        ["git", "-C", str(clone_dir), "checkout", "HEAD", "--", rel],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    src_f = clone_dir / rel
+                    if co.returncode != 0 or not src_f.exists():
+                        continue
+                    try:
+                        env = PcbPlacementEnv(str(src_f), env_cfg)
+                        n_pl = int(env.n_placeable)
+                        n_tot = int(env.n_placeable + env.n_locked)
+                        if n_pl < 8 or n_pl > 700 or env.expert_hpwl_mm <= 10.0:
+                            continue
+                        obs, _ = env.reset()
+                        if float(obs["action_mask"].sum()) <= 0:
+                            continue
+                        out_name = f"{tag}__{src_f.stem}.kicad_pcb"
+                        dst_f = blind_dir / out_name
+                        shutil.copy2(src_f, dst_f)
+                        board_blobs[out_name] = dst_f.read_text(errors="replace")
+                        validated.append({
+                            "file": out_name,
+                            "vol_path": str(dst_f),
+                            "repo": url,
+                            "rel_path": rel,
+                            "n_placeable": n_pl,
+                            "n_total": n_tot,
+                            "expert_hpwl_mm": round(float(env.expert_hpwl_mm), 2),
+                        })
+                        print(f"[blind] VALID {out_name}: N_pl={n_pl} (tot={n_tot}), HPWL={env.expert_hpwl_mm:.1f}mm", flush=True)
+                        picked_from_repo = True
+                        break
+                    except Exception as e:
+                        print(f"[blind] skip {tag}/{rel}: {e}", flush=True)
+                if not picked_from_repo:
+                    print(f"[blind] no valid board in {tag}", flush=True)
+            except Exception as e:
+                print(f"[blind] error {tag}: {e}", flush=True)
+
+    manifest_path = blind_dir / "MANIFEST.json"
+    manifest_path.write_text(json.dumps(validated, indent=2))
+    runs_vol.commit()
+
+    # Run CPU baselines (expert, greedy, greedy_shaped, sa_matched random & greedy-init) on the fresh blind boards
+    out_json = out_dir / "blind_test_cpu_baselines.json"
+    out_md = out_dir / "blind_test_cpu_baselines.md"
+    if validated:
+        board_list = [v["vol_path"] for v in validated]
+        _run_cmd(
+            [
+                "python3", "scripts/eval_baselines.py",
+                "--config", "configs/kaggle_ijcai.yaml",
+                "--boards", *board_list,
+                "--methods", "expert", "expert_legalized", "greedy", "greedy_shaped", "sa_matched",
+                "--seeds", "42", "123", "456",
+                "--sa-init", "greedy",
+                "--route", "--route-iterations", "4", "--route-grid-scale", "2",
+                "--output", str(out_json),
+                "--summary-md", str(out_md),
+            ],
+            log_path=out_dir / "stdout_a3_blind_test.log",
+        )
+        runs_vol.commit()
+
+    return {
+        "wall_s": round(time.time() - t0, 1),
+        "n_boards": len(validated),
+        "manifest": validated,
+        "board_blobs": board_blobs,
+        "md": out_md.read_text() if out_md.exists() else "",
+        "json": json.loads(out_json.read_text()) if out_json.exists() else {},
+    }
+
+
 def _gpu_fn(**kwargs):
     """Register a GPU function unless running in CPU_ONLY mode."""
     if CPU_ONLY:
@@ -1167,13 +1486,57 @@ def main(
     wait: bool = False,
 ) -> None:
     """Spawn the in-cloud orchestrator (or verify dataset directly)."""
-    valid = {"verify", "stage1", "stage2", "stage3", "stage4", "train_all", "all"}
+    valid = {"verify", "greedy_shaped", "batch_a", "stage1", "stage2", "stage3", "stage4", "train_all", "all"}
     if stage not in valid:
         raise ValueError(f"--stage must be one of {sorted(valid)}, got {stage!r}")
+
+    if stage == "batch_a":
+        print("=== Launching Batch A (3 parallel Modal CPU workers) ===", flush=True)
+        h_a1 = run_batch_a1_greedy_init_sa_cpu.spawn()
+        h_a2 = run_batch_a2_ring_controls_cpu.spawn()
+        h_a3 = run_batch_a3_blind_test_cpu.spawn()
+
+        r_a2 = h_a2.get()
+        r_a3 = h_a3.get()
+        r_a1 = h_a1.get()
+
+        local_dir = REPO_ROOT / "modal_outputs" / "results" / "batch_a"
+        local_dir.mkdir(parents=True, exist_ok=True)
+        (local_dir / "sa_greedy_init_test_ood.json").write_text(json.dumps(r_a1["json"], indent=2))
+        (local_dir / "sa_greedy_init_test_ood.md").write_text(r_a1["md"])
+        for arm_name, arm_res in r_a2["arms"].items():
+            (local_dir / f"{arm_name}.json").write_text(json.dumps(arm_res["json"], indent=2))
+            (local_dir / f"{arm_name}.md").write_text(arm_res["md"])
+
+        blind_local = REPO_ROOT / "dataset" / "blind_test"
+        blind_local.mkdir(parents=True, exist_ok=True)
+        (blind_local / "MANIFEST.json").write_text(json.dumps(r_a3["manifest"], indent=2))
+        for fname, content in r_a3["board_blobs"].items():
+            (blind_local / fname).write_text(content)
+        (local_dir / "blind_test_cpu_baselines.json").write_text(json.dumps(r_a3["json"], indent=2))
+        (local_dir / "blind_test_cpu_baselines.md").write_text(r_a3["md"])
+
+        print(f"\n=== BATCH A1: Greedy-init SA ({r_a1['wall_s']}s) ===\n{r_a1['md']}", flush=True)
+        for arm_name, arm_res in r_a2["arms"].items():
+            print(f"\n=== BATCH A2: {arm_name} ===\n{arm_res['md']}", flush=True)
+        print(f"\n=== BATCH A3: Blind Test ({r_a3['n_boards']} fresh boards, {r_a3['wall_s']}s) ===\n{r_a3['md']}", flush=True)
+        return
 
     if stage == "verify":
         res = verify_dataset.remote()
         print("Dataset verification:", res, flush=True)
+        return
+
+    if stage == "greedy_shaped":
+        res = run_greedy_shaped_cpu.remote()
+        local_dir = REPO_ROOT / "modal_outputs" / "results"
+        local_dir.mkdir(parents=True, exist_ok=True)
+        (local_dir / "greedy_shaped_test_ood.json").write_text(json.dumps(res["test_ood_json"], indent=2))
+        (local_dir / "greedy_shaped_test_ood.md").write_text(res["test_ood_md"])
+        (local_dir / "greedy_shaped_rl_pcb_unseen7.json").write_text(json.dumps(res["rl_pcb_json"], indent=2))
+        (local_dir / "greedy_shaped_rl_pcb_unseen7.md").write_text(res["rl_pcb_md"])
+        print(f"=== greedy_shaped Test+OOD ({res['wall_test_ood_s']}s) ===\n{res['test_ood_md']}", flush=True)
+        print(f"=== greedy_shaped Unseen-{res['n_rl_unseen']} RL-PCB ({res['wall_rl_pcb_s']}s) ===\n{res['rl_pcb_md']}", flush=True)
         return
 
     if wait:
